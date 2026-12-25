@@ -83,7 +83,7 @@ test('new tab in an existing browser requires a fresh explicit selection', async
     await cli.openNewTab('https://example.test/new');
     assert.equal(cli.explicitTabSelected, false);
     assert.equal(cli.currentPageId, null);
-    assert.deepEqual(calls, [{name: 'new_page', args: {url: 'https://example.test/new'}}]);
+    assert.deepEqual(calls, [{name: 'new_page', args: {url: 'https://example.test/new', background: true}}]);
     await assert.rejects(cli.executeAction({type: 'title'}), /explicitly selected tab/);
 });
 test('failed tab selection does not read diagnostics from an unselected page', async () => {
@@ -131,4 +131,117 @@ test('explicit websocket bypasses detection and conflicting launch modes fail', 
         assert.throws(() => parseArgs(['--ws-endpoint', endpoint, ...flags]));
     }
     assert.throws(() => parseArgs(['--ws-endpoint', 'https://example.test']));
+});
+
+test('foreground is an explicit, valueless option', () => {
+    assert.equal(parseArgs(['title']).foreground, false);
+    assert.equal(parseArgs(['--foreground', 'title']).foreground, true);
+    assert.throws(() => parseArgs(['--foreground=false', 'title']), /does not take a value/);
+});
+
+for (const foreground of [false, true]) {
+    test(`startup and explicit tab actions honor foreground=${foreground}`, async () => {
+        const {buildChromeLaunchArgs} = require('../scripts/chrome-devtools-runner');
+        const args = buildChromeLaunchArgs({foreground, cdpPort: 0, userDataDir: '/tmp/test'});
+        assert.equal(args.includes('--no-startup-window'), !foreground);
+        assert.equal(args.includes('about:blank'), foreground);
+        assert.ok(!args.some(arg => arg.startsWith('--headless')));
+        const url = 'https://example.test/';
+        for (const requireExplicitTab of [false, true]) {
+            const calls = [];
+            const cli = new ChromeMcpCli({
+                tools: ['new_page', 'select_page', 'navigate_page', 'list_pages'].map(name => ({name})),
+                callTool: async (name, params) => { calls.push([name, params]); },
+            }, {foreground, requireExplicitTab});
+            cli.listPages = async () => [{pageId: 1, selected: true, url}];
+            cli.waitForPageSelectionChange = cli.listPages;
+            await cli.switchTab('1');
+            assert.deepEqual(calls.shift(), ['select_page', {pageId: 1, bringToFront: foreground}]);
+            await cli.openPage(url);
+            assert.equal(calls[0][1].bringToFront, foreground && !requireExplicitTab);
+            assert.equal(calls[1][0], 'navigate_page');
+            calls.length = 0;
+            await cli.openNewTab(url);
+            assert.deepEqual(calls.shift(), ['new_page', {url, background: !foreground}]);
+            assert.ok(calls.every(([, params]) => !params.bringToFront));
+            assert.equal(cli.explicitTabSelected, !requireExplicitTab);
+        }
+    });
+}
+
+test('background startup requests one visible inactive window and propagates CDP errors', async t => {
+    const {WebSocketServer} = require('ws');
+    const {once} = require('node:events');
+    const {createBackgroundWindow} = require('../scripts/chrome-devtools-runner');
+    const server = new WebSocketServer({host: '127.0.0.1', port: 0});
+    t.after(() => server.close());
+    await once(server, 'listening');
+    const endpoint = `ws://127.0.0.1:${server.address().port}`;
+    const requests = [];
+    server.on('connection', socket => socket.on('message', data => {
+        const request = JSON.parse(data);
+        requests.push(request);
+        socket.send(JSON.stringify({method: 'Target.targetCreated'}));
+        const reply = requests.length === 1 ? {result: {targetId: 'page'}} : {error: {message: 'creation failed'}};
+        socket.send(JSON.stringify({id: request.id, ...reply}));
+    }));
+    await createBackgroundWindow(endpoint, 2000);
+    await assert.rejects(createBackgroundWindow(endpoint, 2000), /creation failed/);
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+        assert.equal(request.method, 'Target.createTarget');
+        assert.deepEqual(request.params, {url: 'about:blank', newWindow: true, background: true, focus: false});
+    }
+});
+
+test('X11 lowering targets only the managed window of the launched PID', async () => {
+    const {lowerIsolatedWindow} = require('../scripts/chrome-devtools-runner');
+    const calls = [];
+    const run = async (tool, args) => {
+        calls.push([tool, ...args]);
+        if (tool === 'xprop') return {stdout: 'window id # 0x100, 0xabc'};
+        if (args[0] === 'id') return {stdout: '0x00000ABC\n0x00000DEF\n'};
+    };
+    assert.ok(await lowerIsolatedWindow(42, run));
+    assert.deepEqual(calls, [
+        ['xprop', '-root', '_NET_CLIENT_LIST_STACKING'],
+        ['xdo', 'id', '-p', '42'],
+        ['xdo', 'lower', '-p', '42', '0x00000ABC'],
+    ]);
+});
+
+test('X11 lowering skips ambiguous windows, missing tools and invalid PIDs', async () => {
+    const {lowerIsolatedWindow} = require('../scripts/chrome-devtools-runner');
+    const calls = [];
+    const run = async (tool, args) => {
+        calls.push(args[0]);
+        return {stdout: '0x01 0x02'};
+    };
+    assert.equal(await lowerIsolatedWindow(0, run), false);
+    assert.equal(await lowerIsolatedWindow(42, run), false);
+    assert.deepEqual(calls, ['-root', 'id']);
+    assert.equal(await lowerIsolatedWindow(42, async () => { throw new Error('missing'); }), false);
+});
+
+test('headless is explicit, windowless and isolated', () => {
+    const {buildChromeLaunchArgs} = require('../scripts/chrome-devtools-runner');
+    assert.equal(parseArgs(['title']).headless, false);
+    for (const opts of [[], ['--isolated']]) {
+        const options = parseArgs([...opts, '--headless', 'title']);
+        assert.equal(options.browserMode, 'isolated');
+        assert.equal(options.headless, true);
+        assert.match(buildServerCommand(options), / --isolated --headless/);
+        const args = buildChromeLaunchArgs(options);
+        assert.ok(args.includes('--headless=new'));
+        assert.ok(args.includes('about:blank'));
+        assert.ok(!args.includes('--no-startup-window'));
+    }
+    for (const extra of [
+        ['--foreground'], ['--existing'], ['--ensure-cdp'], ['--server-command', 'mock'],
+        ['--browser-url', 'http://localhost:9222'], ['--ws-endpoint', 'ws://localhost:9222/devtools/browser'],
+        ['--chrome-user-data-dir', '/tmp/profile'], ['--reuse-chrome-profile'],
+    ]) {
+        assert.throws(() => parseArgs(['--headless', ...extra, 'title']));
+    }
+    assert.throws(() => parseArgs(['--headless=false', 'title']), /does not take a value/);
 });

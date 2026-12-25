@@ -27,7 +27,8 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const {spawn} = require('node:child_process');
+const {spawn, execFile} = require('node:child_process');
+const runFile = require('node:util').promisify(execFile);
 const {download} = require('./download');
 const {parseTable, readTable} = require('./table');
 
@@ -87,6 +88,8 @@ function parseArgs(argv) {
     let wsEndpoint = null;
     let ensureCdp = false;
     let browserMode = null;
+    let foreground = false;
+    let headless = false;
     let cdpHost = DEFAULT_CDP_HOST;
     let cdpPort = DEFAULT_CDP_PORT;
     let cdpStartupTimeoutMs = DEFAULT_CDP_STARTUP_TIMEOUT_MS;
@@ -108,6 +111,16 @@ function parseArgs(argv) {
             continue;
         }
 
+        if (value === '--headless') {
+            if (inlineValue !== null) throw new Error('--headless does not take a value.');
+            headless = true;
+            continue;
+        }
+        if (value === '--foreground') {
+            if (inlineValue !== null) throw new Error('--foreground does not take a value.');
+            foreground = true;
+            continue;
+        }
         if (value === '--full') {
             view.full = true;
             continue;
@@ -219,11 +232,16 @@ function parseArgs(argv) {
     if (browserMode && (chromeUserDataDir || reuseChromeProfile)) throw new Error('Explicit browser modes cannot use --chrome-user-data-dir or --reuse-chrome-profile.');
     if (browserMode && serverCommand) throw new Error('Explicit browser modes cannot be combined with a custom MCP server command.');
     browserMode ||= ensureCdp ? 'ensure-cdp' : (browserUrl || wsEndpoint) ? 'existing' : serverCommand ? 'custom' : 'isolated';
+    if (headless && (foreground || browserMode !== 'isolated')) {
+        throw new Error('--headless requires a new isolated Chrome and cannot be combined with --foreground, existing connections, --ensure-cdp or a custom server.');
+    }
     if (browserMode === 'isolated' && (chromeUserDataDir || reuseChromeProfile)) throw new Error('Isolated mode uses a temporary profile. Use --ensure-cdp for a persistent profile.');
     if (browserMode === 'existing' && (chromePath || chromeUserDataDir || reuseChromeProfile)) throw new Error('Existing mode does not launch Chrome. Use --ensure-cdp for launch/profile options.');
 
     return {
         browserMode,
+        foreground,
+        headless,
         debug,
         stdin,
         view,
@@ -281,6 +299,8 @@ class McpStdioClient {
         this.buffer = '';
         this.nextId = 1;
         this.pending = new Map();
+        this.signal = options.signal;
+        this.signal?.addEventListener('abort', () => this.rejectPending(this.signal.reason), {once: true});
         this.exitPromise = null;
         this.serverInfo = null;
         this.serverCapabilities = {};
@@ -302,6 +322,9 @@ class McpStdioClient {
             env: process.env,
         });
 
+        // A terminal interrupt can close the MCP pipe before the runner sees SIGINT.
+        this.child.stdin.on('error', error => this.rejectPending(error));
+
         this.child.stdout.on('data', chunk => {
             this.buffer += chunk.toString('utf8');
             this.consumeMessages();
@@ -322,6 +345,14 @@ class McpStdioClient {
         await this.initialize();
         this.tools = await this.listTools();
         return this;
+    }
+
+    rejectPending(error) {
+        for (const {timer, reject} of this.pending.values()) {
+            clearTimeout(timer);
+            reject(error);
+        }
+        this.pending.clear();
     }
 
     consumeMessages() {
@@ -461,6 +492,7 @@ class McpStdioClient {
     }
 
     sendRequest(method, params, timeoutMs = this.timeoutMs) {
+        if (this.signal?.aborted) return Promise.reject(this.signal.reason);
         const id = this.nextId++;
 
         return new Promise((resolve, reject) => {
@@ -561,6 +593,8 @@ class ChromeMcpCli {
         this.latestSnapshot = null;
         this.currentPageId = null;
         this.currentPageIndex = null;
+        this.foreground = options.foreground === true;
+        this.headless = options.headless === true;
         this.requireExplicitTab = Boolean(options.requireExplicitTab);
         this.explicitTabSelected = false;
         this.currentViewport = null;
@@ -889,6 +923,7 @@ class ChromeMcpCli {
         const outputs = [];
         this.results = [];
         for (let i = 0; i < actions.length; i += 1) {
+            this.client.signal?.throwIfAborted();
             const action = {...actions[i]};
             const step = i + 1;
             if (['click', 'eval'].includes(action.type) && actions[i + 1]?.type === 'dialog') {
@@ -907,7 +942,8 @@ class ChromeMcpCli {
                 throughStep: i + 1,
                 total: actions.length,
                 action: describeAction(action),
-                status: failure ? 'failed' : this.pendingDialog ? 'awaiting-dialog' : 'succeeded',
+                status: this.client.signal?.aborted ? 'interrupted' :
+                    failure ? 'failed' : this.pendingDialog ? 'awaiting-dialog' : 'succeeded',
                 durationMs: Date.now() - startedAt,
                 ...(failure ? {error: {message: failure.message, code: failure.code, context: failure.data}} : {output}),
             });
@@ -1007,6 +1043,7 @@ class ChromeMcpCli {
                 throw new Error(`Unknown action type: ${action.type}`);
             }
         } catch (error) {
+            this.client.signal?.throwIfAborted();
             if (this.requireExplicitTab && !this.explicitTabSelected) throw error;
             throw await this.enrichError(action, error);
         }
@@ -1137,17 +1174,18 @@ class ChromeMcpCli {
     }
 
     async openNewTab(url) {
+        const params = {url, background: !this.foreground};
         if (this.requireExplicitTab) {
             this.explicitTabSelected = false;
             this.currentPageId = null;
             this.currentPageIndex = null;
             this.latestSnapshot = null;
-            await this.callTool(this.requireTool('new_page'), {url});
+            await this.callTool(this.requireTool('new_page'), params);
             return `Opened new tab ${url}. Use list tabs then switch tab <exact URL or ID> to select it.`;
         }
         const tool = this.requireTool('new_page');
         const previousPages = this.hasTool('list_pages') ? await this.listPages().catch(() => []) : [];
-        await this.callTool(tool, {url});
+        await this.callTool(tool, params);
         this.latestSnapshot = null;
         await this.syncCurrentPageId(url, {preferSelected: true, previousPages});
         await this.autoSelectPageContext().catch(error => {
@@ -1179,6 +1217,15 @@ class ChromeMcpCli {
         return {selected: selected.files[0]};
     }
 
+    awaitingDialog(description) {
+        this.pendingDialog = true;
+        this.latestSnapshot = null;
+        const hint = this.headless
+            ? 'The headless session will close without running the remaining steps.'
+            : 'Respond to the dialog before reconnecting; for a planned confirmation, use click followed by accept dialog or dismiss dialog in one instruction.';
+        return `Clicked ${description}; awaiting dialog. ${hint} Do not repeat the click.`;
+    }
+
     async clickSelector(selector, options = {}) {
         const dialogAction = options.dialogAction || null;
 
@@ -1195,18 +1242,14 @@ class ChromeMcpCli {
             });
             const dialog = extractStructuredData(result)?.dialog;
             if (dialog || /# Open dialog\b/.test(extractPlainText(result))) {
-                this.pendingDialog = true;
-                this.latestSnapshot = null;
-                return `Clicked ${resolved.description}; awaiting dialog. Respond to the dialog before reconnecting; for a planned confirmation, use click followed by accept dialog or dismiss dialog in one instruction. Do not repeat the click.`;
+                return this.awaitingDialog(resolved.description);
             }
             try {
                 await this.refreshSnapshot();
             } catch (error) {
                 // The click succeeded. A dialog may open between the response and snapshot.
                 if (!/# Open dialog\b/.test(error.message)) throw error;
-                this.pendingDialog = true;
-                this.latestSnapshot = null;
-                return `Clicked ${resolved.description}; awaiting dialog. Respond to the dialog before reconnecting; for a planned confirmation, use click followed by accept dialog or dismiss dialog in one instruction. Do not repeat the click.`;
+                return this.awaitingDialog(resolved.description);
             }
             return `Clicked ${resolved.description}`;
         }
@@ -1817,6 +1860,7 @@ class ChromeMcpCli {
     async waitForCondition(timeoutMs, predicate, message) {
         const startedAt = Date.now();
         while (Date.now() - startedAt < timeoutMs) {
+            this.client.signal?.throwIfAborted();
             if (await predicate()) {
                 return;
             }
@@ -1869,7 +1913,7 @@ class ChromeMcpCli {
         }).join('\n')}`;
     }
 
-    async selectPage(target, bringToFront = true) {
+    async selectPage(target, bringToFront = this.foreground) {
         const tool = this.requireTool('select_page');
         const payload = {bringToFront};
 
@@ -1902,8 +1946,7 @@ class ChromeMcpCli {
             throw new Error(`Tab not found: ${target}`);
         }
 
-        // Reconnecting selects an automation target without raising the user’s Chrome window.
-        await this.selectPage(page, !this.requireExplicitTab);
+        await this.selectPage(page, this.foreground);
         this.explicitTabSelected = true;
         await this.waitForSelectedPage(page).catch(error => {
             this.logDebug('selected tab verification failed:', error.message);
@@ -2701,6 +2744,31 @@ function renderToolSchemas(tools) {
     })), null, 2);
 }
 
+// Only the newly spawned headless process and its private profile belong to
+// this invocation. Wait for Chrome to exit before removing the profile.
+function headlessCleanup(child, profile, signal) {
+    const closed = new Promise(resolve => child.once('close', resolve));
+    const terminate = () => {
+        if (child.pid && !child.killed && child.exitCode === null && child.signalCode === null) child.kill();
+    };
+    // Interrupt CDP waits promptly. The normal cleanup path still owns the
+    // exit wait and profile removal, including when the group already exited.
+    signal?.addEventListener('abort', terminate, {once: true});
+    process.once('exit', terminate);
+    return async () => {
+        terminate();
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        try {
+            await closed;
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', terminate);
+            process.off('exit', terminate);
+        }
+        await fs.promises.rm(profile, {recursive: true, force: true, maxRetries: 3});
+    };
+}
+
 async function prepareRuntime(options) {
     const runtime = {...options};
 
@@ -2731,13 +2799,24 @@ async function prepareRuntime(options) {
         const chromePath = runtime.chromePath || defaultChromePath();
         ensureChromeExecutable(chromePath);
         runtime.chromeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-devtools-runner-'));
-        const child = launchChromeForCdp({chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir, logFile: runtime.chromeLogFile});
-        runtime.chromePid = child.pid;
-        let launchError;
-        child.once('error', error => { launchError = error; });
-        const deadline = Date.now() + runtime.cdpStartupTimeoutMs;
+        let child;
         try {
+            if (!runtime.headless && !runtime.foreground && process.platform === 'linux' &&
+                (process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland')) {
+                writeOutput('error', '[browser] Wayland may give Chrome keyboard focus at startup. Use --headless for a windowless run.');
+            }
+            child = launchChromeForCdp({
+                headless: runtime.headless,
+                chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir,
+                logFile: runtime.chromeLogFile, foreground: runtime.foreground,
+            });
+            runtime.chromePid = child.pid;
+            if (runtime.headless) runtime.cleanup = headlessCleanup(child, runtime.chromeUserDataDir, runtime.signal);
+            let launchError;
+            child.once('error', error => { launchError = error; });
+            const deadline = Date.now() + runtime.cdpStartupTimeoutMs;
             while (Date.now() < deadline) {
+                runtime.signal?.throwIfAborted();
                 if (launchError) throw launchError;
                 if (child.exitCode !== null || child.signalCode !== null) throw new Error('Chrome exited before CDP became available.');
                 const activePort = path.join(runtime.chromeUserDataDir, 'DevToolsActivePort');
@@ -2751,12 +2830,19 @@ async function prepareRuntime(options) {
                 await delay(100);
             }
             if (!runtime.browserUrl) throw new Error('Timed out waiting for the new Chrome debugging port.');
-            await waitForCdp(runtime.browserUrl, runtime.cdpStartupTimeoutMs, child, runtime.chromeLogFile, chromePath);
+            await finishChromeStartup(runtime, child, chromePath);
+            runtime.signal?.throwIfAborted();
+            runtime.serverCommand = buildServerCommand(runtime);
         } catch (error) {
-            if (child.pid) child.kill();
+            if (runtime.cleanup) await runtime.cleanup();
+            else if (!child) fs.rmSync(runtime.chromeUserDataDir, {recursive: true, force: true});
+            else if (child.pid) child.kill();
             throw error;
         }
-        writeOutput('log', `[browser] New Chrome will remain open after this run. Reconnect with --browser-url ${runtime.browserUrl} and explicitly select a tab.`);
+        if (!runtime.headless) {
+            writeOutput('log', `[browser] New Chrome will remain open after this run. Reconnect with --browser-url ${runtime.browserUrl} and explicitly select a tab.`);
+        }
+        return runtime;
     }
     runtime.serverCommand = buildServerCommand(runtime);
 
@@ -2806,6 +2892,7 @@ function buildServerCommand(options = {}) {
     if (options.wsEndpoint) command += ` --wsEndpoint ${quoteShellArg(options.wsEndpoint)}`;
     if (options.browserMode === 'isolated' && !options.browserUrl) {
         command += ' --isolated';
+        if (options.headless) command += ' --headless';
         if (options.chromePath) command += ` --executablePath ${quoteShellArg(options.chromePath)}`;
     }
 
@@ -2896,6 +2983,7 @@ async function ensureCdp(options) {
 
     const cdpPort = browserUrlPort(options.browserUrl) || options.cdpPort;
     const child = launchChromeForCdp({
+        foreground: options.foreground,
         chromePath,
         cdpPort,
         userDataDir: options.chromeUserDataDir,
@@ -2903,18 +2991,112 @@ async function ensureCdp(options) {
     });
 
     writeOutput('error', `[cdp] starting Chrome pid=${child.pid} port=${cdpPort} userDataDir=${options.chromeUserDataDir}`);
-    await waitForCdp(options.browserUrl, options.cdpStartupTimeoutMs, child, options.chromeLogFile, chromePath);
+    try {
+        await finishChromeStartup(options, child, chromePath);
+    } catch (error) {
+        if (child.pid) child.kill();
+        throw error;
+    }
+}
+
+async function finishChromeStartup(options, child, chromePath) {
+    const version = await waitForCdp(options.browserUrl, options.cdpStartupTimeoutMs, child, options.chromeLogFile, chromePath);
+    if (!options.headless && !options.foreground) {
+        await createBackgroundWindow(version.webSocketDebuggerUrl, options.cdpStartupTimeoutMs);
+        if (options.browserMode === 'isolated' && process.platform === 'linux' &&
+            process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && process.env.XDG_SESSION_TYPE !== 'wayland') {
+            const lowered = await lowerIsolatedWindow(child.pid);
+            if (!lowered && options.debug) writeOutput('error', '[browser] Could not lower the isolated X11 window.');
+        }
+    }
+}
+
+// Focus and stacking are independent on X11. Chrome can own auxiliary windows,
+// so intersect its PID matches with the window manager's list of managed clients.
+async function lowerIsolatedWindow(pid, run = runFile) {
+    if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+    const options = {timeout: 300, killSignal: 'SIGKILL'};
+    const owner = ['-p', String(pid)];
+    const deadline = Date.now() + 750;
+    do {
+        try {
+            const {stdout: stack} = await run('xprop', ['-root', '_NET_CLIENT_LIST_STACKING'], options);
+            const managed = new Set((stack.match(/0x[0-9a-f]+/gi) || []).map(Number));
+            const {stdout: ids} = await run('xdo', ['id', ...owner], options);
+            const windows = ids.trim().split(/\s+/).filter(id => /^0x[0-9a-f]+$/i.test(id) && managed.has(Number(id)));
+            if (windows.length > 1) return false;
+            if (windows.length === 1) {
+                // Recheck ownership in the same command that lowers the individual window.
+                await run('xdo', ['lower', ...owner, windows[0]], options);
+                return true;
+            }
+        } catch (error) {
+            // xdo id returns 1 while the new window is still being mapped.
+            if (error.code !== 1) return false;
+        }
+        await delay(50);
+    } while (Date.now() < deadline);
+    return false;
+}
+
+// Chrome can activate the app when it creates its startup window. Instead, request
+// one visible, inactive window after CDP is ready. Never retry a lost response.
+function createBackgroundWindow(endpoint, timeoutMs) {
+    const WebSocket = require('ws');
+    return new Promise((resolve, reject) => {
+        const socket = new WebSocket(endpoint, {handshakeTimeout: timeoutMs});
+        const timer = setTimeout(() => finish(new Error('Background window creation timed out')), timeoutMs);
+        let settled = false;
+        function finish(error) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.terminate();
+            if (error) reject(error);
+            else resolve();
+        }
+        socket.once('error', finish);
+        socket.once('close', () => finish(new Error('Chrome disconnected before creating the background window')));
+        socket.once('open', () => socket.send(JSON.stringify({
+            id: 1, method: 'Target.createTarget',
+            params: {url: 'about:blank', newWindow: true, background: true, focus: false},
+        })));
+        socket.on('message', data => {
+            try {
+                const response = JSON.parse(data);
+                if (response.id !== 1) return;
+                if (!response.result?.targetId) {
+                    return finish(new Error(response.error?.message || 'Chrome did not return a background target'));
+                }
+                finish();
+            } catch (error) {
+                finish(error);
+            }
+        });
+    });
 }
 
 function launchChromeForCdp(options) {
+    if (!options.headless && !options.foreground) {
+        const expected = require('../package.json').dependencies.ws;
+        let installed;
+        try {
+            installed = require('ws/package.json').version;
+        } catch {
+            // Give existing installations an upgrade instruction before launching Chrome.
+        }
+        if (installed !== expected) {
+            throw new Error(`Pinned ws ${expected} is required for background startup. Run npm ci --ignore-scripts in the skill directory.`);
+        }
+    }
     const args = buildChromeLaunchArgs(options);
     const stdio = buildChromeStdio(options.logFile);
     const child = spawn(options.chromePath, args, {
-        detached: true,
+        detached: !options.headless,
         stdio,
     });
 
-    child.unref();
+    if (!options.headless) child.unref();
     return child;
 }
 
@@ -2925,7 +3107,8 @@ function buildChromeLaunchArgs(options) {
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-search-engine-choice-screen',
-        'about:blank',
+        ...(options.headless ? ['--headless=new'] : []),
+        options.foreground || options.headless ? 'about:blank' : '--no-startup-window',
     ];
 }
 
@@ -2942,14 +3125,7 @@ function buildChromeStdio(logFile) {
 async function waitForCdp(browserUrl, timeoutMs, child = null, logFile = null, chromePath = null) {
     const startedAt = Date.now();
     let lastError = null;
-    let launchExit = null;
     let stableSince = null;
-
-    if (child) {
-        child.once('exit', (code, signal) => {
-            launchExit = {code, signal};
-        });
-    }
 
     while (Date.now() - startedAt < timeoutMs) {
         try {
@@ -2964,15 +3140,15 @@ async function waitForCdp(browserUrl, timeoutMs, child = null, logFile = null, c
                 if (!version || typeof version !== 'object' || !version.webSocketDebuggerUrl) {
                     throw new Error('CDP version response missing webSocketDebuggerUrl');
                 }
-                return;
+                return version;
             }
         } catch (error) {
             lastError = error;
             stableSince = null;
-            if (launchExit) {
+            if (child && (child.signalCode !== null || child.exitCode !== null)) {
                 throw new Error(formatChromeStartupFailure({
-                    code: launchExit.code,
-                    signal: launchExit.signal,
+                    code: child.exitCode,
+                    signal: child.signalCode,
                     logFile,
                     chromePath,
                 }));
@@ -3114,6 +3290,8 @@ function renderUsage() {
         '',
         'Options:',
         '  --existing (connect to running Chrome; requires remote debugging and Chrome approval)',
+        '  --headless (new isolated Chrome without a window; closes on exit; incompatible with --foreground)',
+        '  --foreground (request foreground launch and tab activation. Default: visible background Chrome)',
         '  --isolated (default: launch an independent Chrome with a temporary profile)',
         '  --full / --offset N / --limit N / --text-limit N / --filter TEXT',
         '  --output PATH (save a redacted JSON report; existing files are never overwritten)',
@@ -3139,8 +3317,15 @@ function renderUsage() {
 async function main() {
     let options;
     let client = null;
+    let runtime;
     let reportFd = null;
     const report = {status: 'running', steps: []};
+    const interrupt = new AbortController();
+    const onInterrupt = signal => {
+        if (interrupt.signal.aborted) return;
+        report.signal = signal;
+        interrupt.abort(new Error(`Headless run interrupted by ${signal}`));
+    };
     const saveReport = () => {
         if (reportFd === null) return;
         const contents = JSON.stringify(sanitizeReport(report), null, 2) + '\n';
@@ -3165,12 +3350,21 @@ async function main() {
                 if (['type', 'type-active'].includes(action.type)) rememberInput(action.text);
             }
         }
+        if (options.headless) {
+            options.signal = interrupt.signal;
+            process.on('SIGINT', onInterrupt);
+            process.on('SIGTERM', onInterrupt);
+        }
         if (options.outputPath !== null) {
             reportFd = fs.openSync(options.outputPath, 'wx', 0o600);
             saveReport();
         }
-        const runtime = await prepareRuntime(options);
+        runtime = await prepareRuntime(options);
         const connection = {mode: runtime.browserMode, endpoint: runtime.wsEndpoint || runtime.browserUrl || (runtime.browserMode === 'existing' ? 'autoConnect (running Chrome stable)' : runtime.browserMode === 'isolated' ? 'new temporary Chrome profile' : runtime.browserMode)};
+        if (runtime.headless) {
+            connection.headless = true;
+            connection.endpoint = 'headless (temporary, closes on exit)';
+        }
         report.connection = connection;
         saveReport();
         writeOutput('log', `[browser] mode=${connection.mode} target=${connection.endpoint}`);
@@ -3182,6 +3376,7 @@ async function main() {
             command: runtime.serverCommand,
             debug: runtime.debug,
             timeoutMs: runtime.timeoutMs,
+            signal: runtime.signal,
         });
 
         await client.start();
@@ -3198,6 +3393,8 @@ async function main() {
             browserUrl: runtime.browserUrl,
             isolated: runtime.browserMode === 'isolated',
             view: options.view,
+            foreground: runtime.foreground,
+            headless: runtime.headless,
             requireExplicitTab: runtime.browserMode === 'existing',
             onResult: record => {
                 report.steps.push(record);
@@ -3214,6 +3411,7 @@ async function main() {
                 writeOutput('log', tabs);
             }
         } catch (error) {
+            if (runtime.headless) throw new Error(`Headless Chrome connection failed: ${error.message}`);
             const hint = runtime.wsEndpoint
                 ? 'Verify the WebSocket endpoint and approve the Chrome connection prompt.'
                 : runtime.browserUrl
@@ -3225,6 +3423,7 @@ async function main() {
         report.status = cli.pendingDialog ? 'awaiting-dialog' : 'succeeded';
         saveReport();
     } catch (error) {
+        if (interrupt.signal.aborted) return;
         report.status = 'failed';
         report.error = {message: error.message, code: error.code, context: error.data};
         try { saveReport(); } catch (saveError) { writeOutput('error', 'Failed to save report:', saveError.message); }
@@ -3237,15 +3436,31 @@ async function main() {
         }
         process.exitCode = 1;
     } finally {
-        if (reportFd !== null) fs.closeSync(reportFd);
         if (client) {
             await client.close().catch(closeError => {
                 writeOutput('error', '[error] failed to close MCP client:', closeError.message);
             });
         }
+        if (runtime?.cleanup) {
+            await runtime.cleanup().catch(error => {
+                writeOutput('error', '[error] failed to clean up headless Chrome:', error.message);
+                process.exitCode = 1;
+            });
+        }
+        if (options?.headless) {
+            process.off('SIGINT', onInterrupt);
+            process.off('SIGTERM', onInterrupt);
+            if (interrupt.signal.aborted) {
+                report.status = 'interrupted';
+                process.exitCode = report.signal === 'SIGINT' ? 130 : 143;
+                writeOutput('error', '[interrupted]', interrupt.signal.reason.message);
+                try { saveReport(); } catch (error) { writeOutput('error', 'Failed to save report:', error.message); }
+            }
+        }
+        if (reportFd !== null) fs.closeSync(reportFd);
     }
 }
 
 if (require.main === module) main();
 
-module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime};
+module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime, buildChromeLaunchArgs, createBackgroundWindow, lowerIsolatedWindow};

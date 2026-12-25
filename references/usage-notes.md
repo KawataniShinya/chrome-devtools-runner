@@ -18,11 +18,31 @@ npm run test:browser
 | `tests/connection.test.js` | 通常CDP・許可付きWebSocketの検出、モード競合、タブ明示選択、曖昧タブの拒否、遷移失敗時の再試行防止 |
 | `tests/browser/connection.test.js` | 既存CDPへ再接続、未選択時の誤遷移防止、外部Chromeの維持、接続失敗案内 |
 | `tests/version.test.js` | exact バージョンと lock の一致、未導入・不一致時の停止、明示サーバー、新旧 pageId スキーマ |
+| `tests/browser/headless.test.js` | 画面なしの CLI で表を照合し、Node.js 22 以降ではダウンロードも検証。正常時・失敗時・ダイアログ待ち・ログ初期化失敗時の終了処理。POSIX 環境では SIGINT・SIGTERM・Ctrl+C 相当の中断時に専用 Chrome だけが終了することも検証 |
 | `tests/browser/smoke.test.js` | 実 MCP 初期化・バージョン、画面取得、引用符付き入力、対象フォーム送信、曖昧クリック拒否、画面幅 |
 
-ブラウザテストは `--headless --isolated` の Chrome とローカル fixture を使います。外部サイトの認証情報は不要です。終了時は MCP を閉じます。通常の Chrome 更新は固定していないため、MCP の固定だけで全実行環境の再現性を保証するものではありません。
+ブラウザテストは表示ありの専用ChromeとヘッドレスChromeの両方でローカル fixture を使います。外部サイトの認証情報は不要です。終了時は MCP を閉じます。通常の Chrome 更新は固定していないため、MCP の固定だけで全実行環境の再現性を保証するものではありません。
 
-CI は Node.js 20.19.0 / 22.12.0 / 24.15.0 で構文・Chrome不要テストを実行します。Chrome を使う確認はローカルの `test:browser` で別途実施してください。
+macOSのデスクトップで `RUNNER_TEST_FOCUS=1 npm run test:browser` を実行すると、起動・遷移・タブ作成・入力・クリック・タブ切り替え中の前面アプリのPIDを約80ms間隔で取得します。専用ChromeのPIDが一度でも観測された場合は失敗です。実行中はそのウィンドウを手動で選択しないでください。サンプリング間隔より短い切り替えは検出できないことがあります。
+
+Linux の X11 テストでは、専用の仮想画面で作業用の赤い目印を表示し、Chrome の起動直後と再接続してタブを選択した後の2回、両ウィンドウが重なっていることを確認します。入力先は `_NET_ACTIVE_WINDOW`、重なり順は `_NET_CLIENT_LIST_STACKING` で別々に判定します。測定時点の順序を確認するため、起動途中の一瞬の重なりは検出できません。
+
+```sh
+# Ubuntu で Chrome、Xvfb、xauth、Openbox、x11-utils、xdo、xfonts-base を導入して実行
+xvfb-run -a sh -ec 'openbox & sleep 1; RUNNER_TEST_X11=1 node --test tests/browser/x11.test.js'
+```
+
+CI は Node.js 20.19.0 / 22.12.0 / 24.15.0 で構文・Chrome不要テストを実行します。別ジョブで X11 の重なり順と画面なしの CLI を確認します。その他のブラウザテストはローカルで実行してください。
+
+### GNOME Wayland での任意のフォーカス検証
+
+macOS の PID 監視と X11 の CI では GNOME Wayland のフォーカス移動を再現できません。Mac から検証する場合は Linux 実機または VM の GNOME Wayland デスクトップを開き、その中の端末から実行します。Ubuntu では Python 3、PyGObject（`python3-gi`）、GTK 4（`gir1.2-gtk-4.0`）を使います。
+
+```sh
+GDK_BACKEND=wayland /usr/bin/python3 tests/browser/wayland-focus.py
+```
+
+検証用の GTK ウィンドウが一時的に入力フォーカスを取得します。作業を中断できるときに実行し、終了まで別のウィンドウを操作しないでください。フォーカスを取得できなければ10秒で中止します。取得後に `--headless` でローカル画面を開き、タブ作成・入力・クリック・タブ切り替え・タイトル確認を行います。実行中に GTK の `FOCUSED` 状態が外れた場合は失敗です。このテストの対象は画面なしの場合の入力フォーカスです。表示ありの Chrome の重なり順は測定しません。
 
 ## MCP バージョン更新
 

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {spawn} = require('node:child_process');
+const {spawn, execFileSync} = require('node:child_process');
 const {pathToFileURL} = require('node:url');
 const {setTimeout: delay} = require('node:timers/promises');
 const runner = path.resolve(__dirname, '../../scripts/chrome-devtools-runner.js');
@@ -48,6 +48,9 @@ test('existing CDP reconnects without navigating another tab; missing target sto
         const tabs = await (await fetch(`${endpoint}/json/list`)).json();
         assert.equal(tabs.filter(tab => tab.type === 'page').length, 1);
         assert.equal(tabs.find(tab => tab.type === 'page').url, fixture);
+        // Exercise the opt-in path in headless Chrome without raising a desktop window.
+        const foreground = await run([...args, '--foreground', `switch tab ${fixture} then expect title Runner検証`]);
+        assert.equal(foreground.code, 0, foreground.stderr);
         const reportFile = path.join(profile, 'dialog-report.json');
         const pending = await run([...args, '--output', reportFile, `switch tab ${fixture} then click "Confirm dialog" then read page`]);
         assert.equal(pending.code, 0, pending.stderr);
@@ -72,7 +75,23 @@ test('existing CDP reconnects without navigating another tab; missing target sto
 });
 
 
-test('default Chrome survives MCP disconnect and preserves its page', {timeout: 60000}, async () => {
+// Opt in on a macOS desktop. Other apps can switch freely while the test runs.
+function monitorForeground(t) {
+    if (process.platform !== 'darwin' || process.env.RUNNER_TEST_FOCUS !== '1') return null;
+    const samples = [];
+    let stage = 'startup';
+    const timer = setInterval(() => {
+        const app = execFileSync('/usr/bin/lsappinfo', ['front'], {encoding: 'utf8'}).trim();
+        const info = execFileSync('/usr/bin/lsappinfo', ['info', '-only', 'pid', app], {encoding: 'utf8'});
+        const pid = Number(info.match(/pid\s*=\s*(\d+)/)?.[1]);
+        if (pid > 0) samples.push({pid, stage});
+    }, 80);
+    t.after(() => clearInterval(timer));
+    return {samples, mark: name => { stage = name; }};
+}
+
+test('default Chrome handles background tabs and survives MCP disconnect', {timeout: 60000}, async t => {
+    const monitor = monitorForeground(t);
     const {parseArgs, prepareRuntime, McpStdioClient, ChromeMcpCli} = require('../../scripts/chrome-devtools-runner');
     const runtime = await prepareRuntime(parseArgs(['title']));
     const client = new McpStdioClient({command: runtime.serverCommand});
@@ -80,15 +99,40 @@ test('default Chrome survives MCP disconnect and preserves its page', {timeout: 
         assert.equal(runtime.browserMode, 'isolated');
         assert.match(runtime.serverCommand, /--browserUrl/);
         assert.doesNotMatch(runtime.serverCommand, /--isolated/);
+        monitor?.mark('connect');
         await client.start();
+        if (monitor) {
+            const send = client.callTool.bind(client);
+            client.callTool = (name, ...args) => {
+                monitor.mark(name);
+                return send(name, ...args);
+            };
+        }
         const cli = new ChromeMcpCli(client);
         await cli.initializeSession();
         const fixture = pathToFileURL(path.resolve(__dirname, '../fixtures/browser.html')).href;
         await cli.executeInstruction(`open ${fixture} then expect title Runner検証`);
+        const firstId = cli.currentPageId;
+        await cli.executeInstruction(`new tab ${fixture}#background then expect title Runner検証`);
+        const secondId = cli.currentPageId;
+        assert.notEqual(secondId, firstId);
+        await cli.executeInstruction('type "Login ID" second then click 送信');
+        assert.match(await cli.evaluateScript('() => [location.hash, window.submissions].join(",")'), /#background,1/);
+        await cli.executeInstruction(`switch tab ${firstId}`);
+        assert.match(await cli.evaluateScript('() => window.submissions'), /Eval: 0/);
+        await cli.executeInstruction(`switch tab ${secondId}`);
+        assert.match(await cli.evaluateScript('() => document.querySelector("#login").value'), /second/);
         await client.close();
         const tabs = await (await fetch(`${runtime.browserUrl}/json/list`)).json();
         assert.ok(tabs.some(tab => tab.url === fixture));
         process.kill(runtime.chromePid, 0);
+        if (monitor) {
+            const {samples} = monitor;
+            t.diagnostic(`Foreground app samples: ${samples.length}`);
+            assert.ok(samples.length > 0, 'No foreground app samples available');
+            const activation = samples.find(sample => sample.pid === runtime.chromePid);
+            assert.ok(!activation, `Runner Chrome became the foreground app during ${activation?.stage}`);
+        }
     } finally {
         await client.close();
         process.kill(runtime.chromePid, 'SIGTERM');
