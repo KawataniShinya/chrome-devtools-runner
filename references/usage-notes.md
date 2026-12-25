@@ -24,7 +24,14 @@ npm run test:browser
 
 macOSのデスクトップで `RUNNER_TEST_FOCUS=1 npm run test:browser` を実行すると、起動・遷移・タブ作成・入力・クリック・タブ切り替え中の前面アプリのPIDを約80ms間隔で取得します。専用ChromeのPIDが一度でも観測された場合は失敗です。実行中はそのウィンドウを手動で選択しないでください。サンプリング間隔より短い切り替えは検出できないことがあります。
 
-CI は Node.js 20.19.0 / 22.12.0 / 24.15.0 で構文・Chrome不要テストを実行します。Chrome を使う確認はローカルの `test:browser` で別途実施してください。
+Linux の X11 テストでは、専用の仮想画面で作業用の赤い目印を表示し、Chrome の起動直後と再接続してタブを選択した後の2回、両ウィンドウが重なっていることを確認します。入力先は `_NET_ACTIVE_WINDOW`、重なり順は `_NET_CLIENT_LIST_STACKING` で別々に判定します。測定時点の順序を確認するため、起動途中の一瞬の重なりは検出できません。
+
+```sh
+# Ubuntu で Chrome、Xvfb、xauth、Openbox、x11-utils、xdo、xfonts-base を導入して実行
+xvfb-run -a sh -ec 'openbox & sleep 1; RUNNER_TEST_X11=1 node --test tests/browser/x11.test.js'
+```
+
+CI は Node.js 20.19.0 / 22.12.0 / 24.15.0 で構文・Chrome不要テストを実行します。X11 の重なり順は別ジョブで確認します。その他のブラウザテストはローカルで実行してください。
 
 ## MCP バージョン更新
 

@@ -17,7 +17,7 @@ Use the bundled runner script for browser-driven validation.
 
 - Keep Chrome visible in the background by default. For requests such as 「ずっと背面で」「前面に出さずに」「フォーカスを奪わないで」, omit `--foreground` on every invocation, including retries and reconnections. Do not activate the app through other tools.
 - Only when the user asks to bring Chrome forward (「前面で操作して」「手前に表示して」), pass `--foreground`. This choice is independent of whether to use an existing Chrome. To bring an authorized running session forward, reconnect with that flag and explicitly `switch tab` to its target.
-- Background operation avoids requesting activation. It does not lower an already active window or control OS prompts and site-created windows.
+- Input focus and window stacking are independent. Chrome may cover the user's work even when input focus stays put. On Linux X11 with `xprop` and `xdo`, the runner requests lowering only the uniquely identified new isolated window at startup. Never promise unobstructed visibility, especially on macOS, Windows, Wayland, reconnections or systems missing these tools. OS prompts and site-created windows can still activate.
 
 ## Workflow
 

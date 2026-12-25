@@ -27,7 +27,8 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const {spawn} = require('node:child_process');
+const {spawn, execFile} = require('node:child_process');
+const runFile = require('node:util').promisify(execFile);
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -2869,7 +2870,40 @@ async function finishChromeStartup(options, child, chromePath) {
     const version = await waitForCdp(options.browserUrl, options.cdpStartupTimeoutMs, child, options.chromeLogFile, chromePath);
     if (!options.foreground) {
         await createBackgroundWindow(version.webSocketDebuggerUrl, options.cdpStartupTimeoutMs);
+        if (options.browserMode === 'isolated' && process.platform === 'linux' &&
+            process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && process.env.XDG_SESSION_TYPE !== 'wayland') {
+            const lowered = await lowerIsolatedWindow(child.pid);
+            if (!lowered && options.debug) writeOutput('error', '[browser] Could not lower the isolated X11 window.');
+        }
     }
+}
+
+// Focus and stacking are independent on X11. Chrome can own auxiliary windows,
+// so intersect its PID matches with the window manager's list of managed clients.
+async function lowerIsolatedWindow(pid, run = runFile) {
+    if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+    const options = {timeout: 300, killSignal: 'SIGKILL'};
+    const owner = ['-p', String(pid)];
+    const deadline = Date.now() + 750;
+    do {
+        try {
+            const {stdout: stack} = await run('xprop', ['-root', '_NET_CLIENT_LIST_STACKING'], options);
+            const managed = new Set((stack.match(/0x[0-9a-f]+/gi) || []).map(Number));
+            const {stdout: ids} = await run('xdo', ['id', ...owner], options);
+            const windows = ids.trim().split(/\s+/).filter(id => /^0x[0-9a-f]+$/i.test(id) && managed.has(Number(id)));
+            if (windows.length > 1) return false;
+            if (windows.length === 1) {
+                // Recheck ownership in the same command that lowers the individual window.
+                await run('xdo', ['lower', ...owner, windows[0]], options);
+                return true;
+            }
+        } catch (error) {
+            // xdo id returns 1 while the new window is still being mapped.
+            if (error.code !== 1) return false;
+        }
+        await delay(50);
+    } while (Date.now() < deadline);
+    return false;
 }
 
 // Chrome can activate the app when it creates its startup window. Instead, request
@@ -3260,4 +3294,4 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime, buildChromeLaunchArgs, createBackgroundWindow};
+module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime, buildChromeLaunchArgs, createBackgroundWindow, lowerIsolatedWindow};

@@ -17,3 +17,22 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+  x11:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth openbox x11-utils xdo xfonts-base
+      - run: |
+          xvfb-run -a sh -ec '
+            openbox &
+            sleep 1
+            RUNNER_TEST_X11=1 node --test tests/browser/x11.test.js
+          '

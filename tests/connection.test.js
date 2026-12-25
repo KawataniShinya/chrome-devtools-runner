@@ -193,3 +193,32 @@ test('background startup requests one visible inactive window and propagates CDP
         assert.deepEqual(request.params, {url: 'about:blank', newWindow: true, background: true, focus: false});
     }
 });
+
+test('X11 lowering targets only the managed window of the launched PID', async () => {
+    const {lowerIsolatedWindow} = require('../scripts/chrome-devtools-runner');
+    const calls = [];
+    const run = async (tool, args) => {
+        calls.push([tool, ...args]);
+        if (tool === 'xprop') return {stdout: 'window id # 0x100, 0xabc'};
+        if (args[0] === 'id') return {stdout: '0x00000ABC\n0x00000DEF\n'};
+    };
+    assert.ok(await lowerIsolatedWindow(42, run));
+    assert.deepEqual(calls, [
+        ['xprop', '-root', '_NET_CLIENT_LIST_STACKING'],
+        ['xdo', 'id', '-p', '42'],
+        ['xdo', 'lower', '-p', '42', '0x00000ABC'],
+    ]);
+});
+
+test('X11 lowering skips ambiguous windows, missing tools and invalid PIDs', async () => {
+    const {lowerIsolatedWindow} = require('../scripts/chrome-devtools-runner');
+    const calls = [];
+    const run = async (tool, args) => {
+        calls.push(args[0]);
+        return {stdout: '0x01 0x02'};
+    };
+    assert.equal(await lowerIsolatedWindow(0, run), false);
+    assert.equal(await lowerIsolatedWindow(42, run), false);
+    assert.deepEqual(calls, ['-root', 'id']);
+    assert.equal(await lowerIsolatedWindow(42, async () => { throw new Error('missing'); }), false);
+});
