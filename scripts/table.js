@@ -87,12 +87,20 @@ function readTable({name, where = {}, columns, one = false, emptyText}) {
         result.skippedUnnamedColumns = headings.filter((_, i) => !headers[i]).map(cell => cell.cellIndex + 1);
     }
     const shown = allHeadings.map(cell => Boolean(visible(cell)));
+    function matchesEmptyWidth(span) {
+        if (span < 2) return false;
+        if (span === allHeadings.length) return true;
+        // Some grids count only data columns when rendering the empty message.
+        const leading = allHeadings[0];
+        return span === allHeadings.length - 1 && shown[0] && leading.tagName === 'TH' &&
+            headers[0] === '' && Array.from(leading.querySelectorAll('input[type="checkbox"],[role="checkbox"]')).some(visible);
+    }
     for (const row of rows) {
         const values = Array.from(row.cells);
         const first = values[0];
         if (emptyText && rows.length === 1 && row.parentElement.tagName === 'TBODY' &&
             values.length === 1 && first.tagName === 'TD' && first.rowSpan === 1 &&
-            first.colSpan > 1 && first.colSpan === allHeadings.length && visible(first) &&
+            matchesEmptyWidth(first.colSpan) && visible(first) &&
             text(first) === clean(emptyText)) {
             result.emptyText = text(first);
             continue;

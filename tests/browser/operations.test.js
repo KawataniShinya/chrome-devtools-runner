@@ -120,6 +120,36 @@ test('table matching across controls, hidden cells and empty states', {timeout: 
         await assert.rejects(query('Inventory', empty), /Merged/);
         await change("document.querySelector('#inventory tbody').innerHTML = ''");
         assert.equal((await query('Inventory')).count, 0);
+
+        // A separate select-all column is not always included in the empty row's span.
+        await change(`
+            const table = document.querySelector('#inventory');
+            table.tHead.rows[0].innerHTML = '<th><input type="checkbox"></th>' +
+                Array.from({length: 16}, (_, i) => '<th>Field ' + i + '</th>').join('');
+            table.tBodies[0].innerHTML = '<tr><td colspan="16">No items</td></tr>';
+        `);
+        assert.equal((await query('Inventory', empty)).count, 0);
+        const noItems = await query('Inventory', {emptyText: 'No items'});
+        assert.equal(noItems.emptyText, 'No items');
+        assert.deepEqual(noItems.skippedUnnamedColumns, [1]);
+        await assert.rejects(query('Inventory', {...empty, one: true}), /found 0/);
+        await assert.rejects(query('Inventory', {columns: []}), /Merged/);
+        await assert.rejects(query('Inventory', {...empty, emptyText: 'No item'}), /Merged/);
+        await change(`
+            const row = document.querySelector('#inventory tbody').insertRow();
+            for (let i = 0; i < 17; i++) row.insertCell().textContent = 'Item';
+        `);
+        await assert.rejects(query('Inventory', empty), /Merged/);
+        await change("document.querySelector('#inventory tbody').deleteRow(1)");
+        await change("document.querySelector('#inventory td').colSpan = 17");
+        assert.equal((await query('Inventory', empty)).count, 0);
+        await change("document.querySelector('#inventory td').colSpan = 15");
+        await assert.rejects(query('Inventory', empty), /Merged/);
+        await change("document.querySelector('#inventory td').colSpan = 16");
+        await change("document.querySelector('#inventory th').append('Select')");
+        await assert.rejects(query('Inventory', empty), /Merged/);
+        await change("document.querySelector('#inventory th').replaceChildren()");
+        await assert.rejects(query('Inventory', empty), /Merged/);
     } finally {
         await client.close();
     }
