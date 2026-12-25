@@ -286,11 +286,42 @@ node scripts/chrome-devtools-runner.js --existing 'switch tab http://localhost:3
 | 待機・検証 | `wait text`, `wait url /path`, `wait text gone Loading`, `expect text 完了`, `expect url /path`, `expect title タイトル` |
 | 画面幅 | `set viewport mobile`, `set viewport 1280x720`, `read viewport` |
 | ダイアログ | `accept dialog`, `dismiss dialog` |
+| 表の照合 | `table {"name":"注文一覧","where":{"注文番号":"42"},"columns":["状態"],"one":true}` |
+| ファイル | `upload "登録用CSV" "/tmp/test.csv"`, `download "CSV出力"` |
 | JavaScript | `eval () => document.title` |
 
 ラベルが複数に一致した場合は停止します。新しい snapshot の `uid:<ID>` や一意な CSS セレクタで対象を特定してください。`submit` はフォーカス中のフォーム、またはページ内で唯一のフォームを対象とします。明示した対象が存在しない・複数ある・入力検証に失敗する場合、別のフォームへフォールバックしません。
 
 クリック成功だけでは遷移成功の証明にはなりません。`wait` / `expect` で結果を確認してください。新しいタブが開いた場合は `list tabs` → `switch tab` → 検証の順に操作します。
+
+## 表の照合
+
+`table` は表示中の HTML 表を読み、件数とセルの情報を JSON で返します。画面全体の `expect text` では区別できない新旧の履歴や、同じ文言のボタンと文字列を確認できます。
+
+```sh
+node scripts/chrome-devtools-runner.js 'open http://localhost:3000/history then wait 成功 then table {"name":"テスト","where":{"詳細":"旧"},"columns":["結果","操作"],"one":true}'
+```
+
+- `name` は caption、aria-label、aria-labelledby、親の region・tabpanel のラベル、表またはその親の直前にある見出しや単純なテキスト要素に一致させます。コンテナ内の表示中の表が1つなら、ページ送りや検索フォームを挟んで前方の見出しも探します。別の表を越えて探索しません。省略時は表示中の表が1つの場合のみ選択します。対象を特定できないときは候補を返します。
+- `where` は列名と文字列値の組をすべて満たす行に絞ります。空白を正規化して完全一致で比較します。省略時は全表示行が対象です。
+- `columns` は取得する列です。省略時は名前のある表示列を取得し、選択欄などの無名列は除外します。除外した列の位置を `skippedUnnamedColumns` に返します（非表示列も含めて左から1始まり）。同名の列は自動選択しません。空配列なら件数のみです。各セルには `text` と `buttons` があり、各ボタンは `name` と `enabled` を返します。有効性は disabled、aria-disabled、inert で判定します。実際にクリックできるかは別途確認してください。
+- `count` は一致件数です。`one:true` は0件・複数件で失敗します。`rows` の上限は100件で、省略時には `truncated:true` を返します。結果の正しさは各テストの期待値と照合してください。
+- `scope: "rendered-rows-only"` は現在描画されている行のみを示します。ページ送りやスクロールは行いません。見出しとデータ行の列数と表示位置を、非表示列を含めた元の位置で確認します。表示位置が異なる行、複数段見出し、下記の案内行以外の結合セルはエラーになります。
+- 空の `tbody` はそのまま0件になります。結合セルの案内行を0件として扱うには、例のように画面上の文言を指定します。
+
+```text
+table {"name":"在庫一覧","columns":[],"emptyText":"該当する商品はありません"}
+```
+
+`emptyText` は表示中のデータ行が1行で、`tbody` 内の1つの `td` が全列（2列以上）にまたがり、空白を正規化した文字列が完全一致する場合に適用します。先頭が無名の表示列で、見出しに表示中のチェックボックスがある場合に限り、その1列を除いた幅（2列以上）も認めます。例えば選択欄とデータ16列の表では、案内行の `colspan` は17または16です。結果には一致した `emptyText` を含めます。指定がない場合や読み込み中など別の文言の場合、結合行はエラーになります。`one:true` は0件でも失敗します。
+
+## ファイル操作
+
+- `upload "登録用CSV" "/tmp/test.csv"` は snapshot 上のボタン名が完全一致するファイル入力欄、または `uid:<ID>` にファイルを1件設定し、選択後のファイル名を `selected` に返します。ブラウザと runner が同じローカルファイルを参照でき、MCP が許可した場所を使ってください。試験用ファイルには OS の一時ディレクトリが使えます。
+- runner は送信ボタンを押しません。選択時に自動送信する画面もあります。選択確認に失敗しても再送前に画面を確認し、登録・拒否の結果は別途検証してください。
+- `download "CSV出力"` はクリック前に監視を開始し、完了後に提案ファイル名 `name`、実際の保存先 `path`、バイト数 `bytes` を返します。操作ごとに OS の一時ディレクトリ内の専用フォルダへ一意の ID で保存します。検査後は不要なファイルを削除してください。
+- ダウンロードは Node.js 22 以降の標準 WebSocket と、新規の専用 Chrome が必要です。同一 URL のタブが複数ある場合はクリック前に停止します。メインフレームから1件ずつ取得し、他のダウンロードを並行させないでください。既存 Chrome への再接続や iframe、新しいタブでの取得は対象外です。
+- 30秒の待機超過は `DOWNLOAD_TIMEOUT`、Chrome のキャンセル通知は `DOWNLOAD_CANCELED`、完了通知後のファイル欠落は `DOWNLOAD_SAVE_FAILED` です。Chrome がキャンセルとして通知した失敗の詳細原因は特定できません。タイムアウト後に保存が続くことがあります。
 
 ## 秘密値と出力
 

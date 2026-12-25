@@ -22,15 +22,14 @@ for (const installedVersion of [null, '0.0.0']) {
     test(`missing or mismatched installation fails before browser startup: ${installedVersion}`, () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-version-'));
         try {
-            fs.mkdirSync(path.join(root, 'scripts'));
-            fs.copyFileSync(path.resolve(__dirname, '../scripts/chrome-devtools-runner.js'), path.join(root, 'scripts/runner.js'));
+            fs.cpSync(path.resolve(__dirname, '../scripts'), path.join(root, 'scripts'), {recursive: true});
             fs.copyFileSync(path.resolve(__dirname, '../package.json'), path.join(root, 'package.json'));
             if (installedVersion) {
                 const dependency = path.join(root, 'node_modules/chrome-devtools-mcp');
                 fs.mkdirSync(dependency, {recursive: true});
                 fs.writeFileSync(path.join(dependency, 'package.json'), JSON.stringify({version: installedVersion}));
             }
-            const result = spawnSync(process.execPath, [path.join(root, 'scripts/runner.js'), '--ensure-cdp', 'title'], {
+            const result = spawnSync(process.execPath, [path.join(root, 'scripts/chrome-devtools-runner.js'), '--ensure-cdp', 'title'], {
                 encoding: 'utf8', env: {...process.env, MCP_SERVER_COMMAND: ''}, timeout: 5000,
             });
             assert.equal(result.status, 1);
