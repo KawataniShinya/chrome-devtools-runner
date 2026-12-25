@@ -10,7 +10,7 @@ test('parse table and file commands including embedded separators', () => {
         {type:'upload',selector:'File input',file:path.resolve('a and b.csv')},
         {type:'download',selector:'Export CSV'},
     ]);
-    for (const invalid of ['table null','table {"where":[]}', 'table {"one":"true"}', 'table {"column":[]}', 'table {"columns":[1]}', 'upload File']) {
+    for (const invalid of ['table null', 'table {"emptyText":" "}', 'table {"emptyText":true}','table {"where":[]}', 'table {"one":"true"}', 'table {"column":[]}', 'table {"columns":[1]}', 'upload File']) {
         assert.throws(() => cli.parseInstruction(invalid));
     }
 });

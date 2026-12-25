@@ -302,11 +302,18 @@ node scripts/chrome-devtools-runner.js --existing 'switch tab http://localhost:3
 node scripts/chrome-devtools-runner.js 'open http://localhost:3000/history then wait 成功 then table {"name":"テスト","where":{"詳細":"旧"},"columns":["結果","操作"],"one":true}'
 ```
 
-- `name` は caption、aria-label、aria-labelledby、親の region・tabpanel のラベル、表またはその親の直前にある見出しや単純なテキスト要素に一致させます。省略時は表示中の表が1つの場合のみ選択します。対象を特定できないときは候補を返します。
+- `name` は caption、aria-label、aria-labelledby、親の region・tabpanel のラベル、表またはその親の直前にある見出しや単純なテキスト要素に一致させます。コンテナ内の表示中の表が1つなら、ページ送りや検索フォームを挟んで前方の見出しも探します。別の表を越えて探索しません。省略時は表示中の表が1つの場合のみ選択します。対象を特定できないときは候補を返します。
 - `where` は列名と文字列値の組をすべて満たす行に絞ります。空白を正規化して完全一致で比較します。省略時は全表示行が対象です。
-- `columns` は取得する列です。省略時は全列、空配列なら件数のみです。各セルには `text` と `buttons` があり、各ボタンは `name` と `enabled` を返します。有効性は disabled、aria-disabled、inert で判定します。実際にクリックできるかは別途確認してください。
+- `columns` は取得する列です。省略時は名前のある表示列を取得し、選択欄などの無名列は除外します。除外した列の位置を `skippedUnnamedColumns` に返します（非表示列も含めて左から1始まり）。同名の列は自動選択しません。空配列なら件数のみです。各セルには `text` と `buttons` があり、各ボタンは `name` と `enabled` を返します。有効性は disabled、aria-disabled、inert で判定します。実際にクリックできるかは別途確認してください。
 - `count` は一致件数です。`one:true` は0件・複数件で失敗します。`rows` の上限は100件で、省略時には `truncated:true` を返します。結果の正しさは各テストの期待値と照合してください。
-- `scope: "rendered-rows-only"` は現在描画されている行のみを示します。ページ送りやスクロールは行いません。単一の見出し行と同じ列数のデータ行を対象とし、結合セルや複数段見出しなどはエラーになります。
+- `scope: "rendered-rows-only"` は現在描画されている行のみを示します。ページ送りやスクロールは行いません。見出しとデータ行の列数と表示位置を、非表示列を含めた元の位置で確認します。表示位置が異なる行、複数段見出し、下記の案内行以外の結合セルはエラーになります。
+- 空の `tbody` はそのまま0件になります。全列を結合した案内行を0件として扱うには、例のように画面上の文言を指定します。
+
+```text
+table {"name":"在庫一覧","columns":[],"emptyText":"該当する商品はありません"}
+```
+
+`emptyText` は表示中のデータ行が1行で、`tbody` 内の1つの `td` が全列（2列以上）にまたがり、空白を正規化した文字列が完全一致する場合だけ適用します。結果には一致した `emptyText` を含めます。指定がない場合や読み込み中など別の文言の場合、結合行はエラーになります。`one:true` は0件でも失敗します。
 
 ## ファイル操作
 

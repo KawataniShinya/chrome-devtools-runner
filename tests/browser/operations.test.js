@@ -76,3 +76,51 @@ test('isolated downloads track completed files across repeated names', {timeout:
         }
     }
 });
+
+test('table matching across controls, hidden cells and empty states', {timeout: 90000}, async () => {
+    const client = new McpStdioClient({command: buildServerCommand(parseArgs(['title'])) + ' --headless --no-usage-statistics --no-performance-crux'});
+    try {
+        await client.start();
+        const cli = new ChromeMcpCli(client);
+        await cli.initializeSession();
+        await cli.executeInstruction('open ' + pathToFileURL(path.resolve(__dirname, '../fixtures/tables.html')).href);
+        const query = async (name, options = {}) =>
+            (await cli.executeInstruction('table ' + JSON.stringify({name, ...options})))[0];
+        const change = source => cli.evaluateScript('() => { ' + source + ' }');
+
+        const orders = await query('Orders', {one: true});
+        assert.deepEqual(orders.skippedUnnamedColumns, [1]);
+        assert.deepEqual(Object.keys(orders.rows[0]), ['Order ID', 'Tracking']);
+        assert.equal(orders.rows[0].Tracking.text, 'TRACK-7');
+        assert.equal((await query('Orders', {columns: []})).count, 1);
+        await assert.rejects(query('Shared'), /found 0 Candidates/);
+        await change("document.querySelector('h2').textContent = 'Orders'");
+        await assert.rejects(query('Orders'), /found 2 Candidates/);
+        await change("document.querySelector('h2').textContent = 'Inventory'");
+
+        // Equal visible counts do not establish a column mapping.
+        await change('orders.rows[0].cells[0].hidden = true; orders.rows[1].cells[2].hidden = true');
+        await assert.rejects(query('Orders', {where: {Tracking: 'ORDER-42'}, one: true}), /visibility/);
+        await assert.rejects(query('Orders', {columns: []}), /visibility/);
+        await change('orders.rows[1].cells[2].hidden = false; orders.rows[1].cells[0].hidden = true');
+        const aligned = await query('Orders', {where: {'Order ID': 'ORDER-42'}, one: true});
+        assert.equal(aligned.rows[0].Tracking.text, 'TRACK-7');
+        await change('orders.rows[1].cells[0].colSpan = 2');
+        await assert.rejects(query('Orders'), /Merged/);
+        await change('orders.rows[0].cells[0].colSpan = 2');
+        await assert.rejects(query('Orders'), /Merged headers/);
+
+        const empty = {columns: [], emptyText: 'No items'};
+        await assert.rejects(query('Inventory', {columns: []}), /Merged/);
+        assert.equal((await query('Inventory', empty)).count, 0);
+        await assert.rejects(query('Inventory', {...empty, one: true}), /found 0/);
+        await change("document.querySelector('#inventory td').textContent = 'Loading'");
+        await assert.rejects(query('Inventory', empty), /Merged/);
+        await change("document.querySelector('#inventory tbody').innerHTML = '<tr><td>Pen<td>1<tr><td colspan=2>No items'");
+        await assert.rejects(query('Inventory', empty), /Merged/);
+        await change("document.querySelector('#inventory tbody').innerHTML = ''");
+        assert.equal((await query('Inventory')).count, 0);
+    } finally {
+        await client.close();
+    }
+});
