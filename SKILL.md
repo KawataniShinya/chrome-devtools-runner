@@ -15,7 +15,9 @@ Use the bundled runner script for browser-driven validation.
 
 ## Window focus
 
-- Keep Chrome visible in the background by default. For requests such as 「ずっと背面で」「前面に出さずに」「フォーカスを奪わないで」, omit `--foreground` on every invocation, including retries and reconnections. Do not activate the app through other tools.
+- By default, request a visible window without activation. For requests such as 「ずっと背面で」「前面に出さずに」「フォーカスを奪わないで」, omit `--foreground` on every invocation, including retries and reconnections. Do not activate the app through other tools.
+- On GNOME Wayland, starting visible Chrome has taken keyboard focus even with background startup. If uninterrupted work is required, explain this risk before launching. When the user requests or accepts a windowless run, use `--headless`. Never silently switch between visible and headless execution.
+- `--headless` is for a new isolated Chrome only. It cannot be combined with `--foreground`, existing connections, `--ensure-cdp`, custom servers or persistent profiles. Chain all steps in one invocation. The process and temporary profile are cleaned up on completion or failure. Reports and downloaded files remain. If an unexpected dialog stops the run, there is no session to reconnect to. Verify the outcome before any retry.
 - Only when the user asks to bring Chrome forward (「前面で操作して」「手前に表示して」), pass `--foreground`. This choice is independent of whether to use an existing Chrome. To bring an authorized running session forward, reconnect with that flag and explicitly `switch tab` to its target.
 - Input focus and window stacking are independent. Chrome may cover the user's work even when input focus stays put. On Linux X11 with `xprop` and `xdo`, the runner requests lowering only the uniquely identified new isolated window at startup. Never promise unobstructed visibility, especially on macOS, Windows, Wayland, reconnections or systems missing these tools. OS prompts and site-created windows can still activate.
 

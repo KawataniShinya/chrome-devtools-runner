@@ -36,3 +36,4 @@ jobs:
             sleep 1
             RUNNER_TEST_X11=1 node --test tests/browser/x11.test.js
           '
+      - run: node --test tests/browser/headless.test.js

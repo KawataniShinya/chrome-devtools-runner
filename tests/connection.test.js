@@ -222,3 +222,26 @@ test('X11 lowering skips ambiguous windows, missing tools and invalid PIDs', asy
     assert.deepEqual(calls, ['-root', 'id']);
     assert.equal(await lowerIsolatedWindow(42, async () => { throw new Error('missing'); }), false);
 });
+
+test('headless is explicit, windowless and isolated', () => {
+    const {buildChromeLaunchArgs} = require('../scripts/chrome-devtools-runner');
+    assert.equal(parseArgs(['title']).headless, false);
+    for (const opts of [[], ['--isolated']]) {
+        const options = parseArgs([...opts, '--headless', 'title']);
+        assert.equal(options.browserMode, 'isolated');
+        assert.equal(options.headless, true);
+        assert.match(buildServerCommand(options), / --isolated --headless/);
+        const args = buildChromeLaunchArgs(options);
+        assert.ok(args.includes('--headless=new'));
+        assert.ok(args.includes('about:blank'));
+        assert.ok(!args.includes('--no-startup-window'));
+    }
+    for (const extra of [
+        ['--foreground'], ['--existing'], ['--ensure-cdp'], ['--server-command', 'mock'],
+        ['--browser-url', 'http://localhost:9222'], ['--ws-endpoint', 'ws://localhost:9222/devtools/browser'],
+        ['--chrome-user-data-dir', '/tmp/profile'], ['--reuse-chrome-profile'],
+    ]) {
+        assert.throws(() => parseArgs(['--headless', ...extra, 'title']));
+    }
+    assert.throws(() => parseArgs(['--headless=false', 'title']), /does not take a value/);
+});

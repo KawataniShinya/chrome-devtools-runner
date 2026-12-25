@@ -29,20 +29,22 @@ npm ci --ignore-scripts
 | 新規Chrome（既定） | 「ブラウザで確認してください」または「新規Chromeで確認してください」 | 新しいプロセス・一時プロファイルで起動。Chrome側の手動設定は不要 |
 | 起動済みChrome | **「起動済みChromeで確認してください」** | 既存のChromeへ接続。デバッグ有効化と接続許可が必要 |
 
-どちらの場合も、確認後はChromeを開いたままにします。新規Chromeは普段のChromeのログイン状態を引き継ぎません。
+表示ありの場合は、確認後もChromeを開いたままにします。新規Chromeは普段のChromeのログイン状態を引き継ぎません。
 
-### 前面表示の指定
+### 画面表示とフォーカスの指定
 
 既定では、画面を表示したままバックグラウンドで操作します。起動済みのChromeに接続する場合も同じです。
 
 | 依頼の例 | runner の動作 |
 |---|---|
 | 「ブラウザで確認して」「作業中なのでずっと背面で確認して」 | 新しいウィンドウやタブの作成、操作対象の選択で前面表示を要求しません。 |
+| 「画面を表示せずに新規Chromeで確認して」 | `--headless` でウィンドウを開かずに実行し、終了時に専用Chromeを閉じます。 |
 | 「Chromeを前面に出して操作して」 | `--foreground` を付け、通常の起動とタブのアクティブ化を要求します。 |
 
 ```bash
 node scripts/chrome-devtools-runner.js "open http://localhost:3000 then read page"
 node scripts/chrome-devtools-runner.js --foreground "open http://localhost:3000 then read page"
+node scripts/chrome-devtools-runner.js --headless "open http://localhost:3000 then read page"
 ```
 
 指定はコマンドごとに有効です。バックグラウンドでは、操作対象と画面上で選択されているタブが異なることがあります。既存のウィンドウの重なり順は変更しません。OSの許可画面、サイトが開く別ウィンドウ、Chromeのバージョンや環境によってはフォーカスが移ることがあります。
@@ -52,6 +54,13 @@ node scripts/chrome-devtools-runner.js --foreground "open http://localhost:3000 
 LinuxのX11環境では、`xprop` と `xdo` があるときに、既定の新規起動で作成した専用Chromeだけを背面へ移すように要求します。Ubuntuでは `sudo apt install x11-utils xdo` で導入できます。対象は起動したプロセスのPIDとウィンドウマネージャーの管理一覧から1つに特定できたウィンドウに限ります。起動直後に一時的に重なることがあります。
 
 macOS、Windows、Wayland、ツールがない環境や対象が一意に特定できない場合は重なり順を制御しません。`--foreground`、既存Chromeへの接続、`--ensure-cdp` でも背面移動は行いません。ウィンドウマネージャーが要求を受け入れない場合も、ブラウザ操作は続行します。
+
+**GNOME Wayland で作業を中断したくない場合**　Ubuntu 26.04.1 LTS と Chrome 159 の組み合わせでは、表示ありの既定起動で作業中のウィンドウから Chrome にキーボードの入力先が移りました。runner は Wayland での既定の新規起動時に注意を表示します。画面を見なくてよい場合は `--headless` を明示してください。環境による自動切り替えは行いません。
+
+`--headless` は新規の専用 Chrome 限定で、`--isolated` と併用できます。`--foreground`、既存ブラウザへの接続、`--ensure-cdp`、カスタム MCP サーバー、永続プロファイルとは併用できません。
+
+- 一連の操作を同じコマンドにまとめてください。終了時には成功・失敗を問わず専用 Chrome を終了し、一時プロファイルを削除します。後からの再接続はできません。ダウンロードしたファイルと `--output` レポートは残ります。
+- 確認ダイアログへの応答が決まっている場合は、`click` に続けて `accept dialog` または `dismiss dialog` を指定します。予期しないダイアログで `awaiting-dialog` になった場合、残りの操作は実行されずセッションは終了します。クリックを繰り返す前に処理結果を確認してください。
 
 ### 新規Chromeで確認する場合（既定）
 
@@ -227,6 +236,7 @@ sequenceDiagram
 | 既存Chrome | `--existing` | 標準CDP接続先を確認し、利用できなければMCPの `--autoConnect` でChrome stableを検出 |
 | 既存CDP | `--browser-url http://127.0.0.1:9222` | 指定したCDP接続先へ接続。新しいChromeは起動しない |
 | WebSocket指定 | `--ws-endpoint ws://127.0.0.1:9222/devtools/browser` | 指定したブラウザWebSocketへ接続。Chrome側の接続許可は維持 |
+| 画面なし | `--headless` | 一時プロファイルで新規Chromeを起動し、終了時に閉じる |
 | 独立Chrome（既定） | 指定なし、または `--isolated` | runnerが一時プロファイルの新規Chromeを起動し、終了後も残す。普段のログイン状態は引き継がない |
 | CDP起動補助（従来互換） | `--ensure-cdp` | 指定CDPに接続し、接続できなければChromeを起動 |
 
@@ -235,6 +245,8 @@ flowchart TD
     Start[接続方法を選択] --> Existing[明示指定：--existing]
     Start --> Endpoint[--browser-url]
     Start --> Isolated[既定 / --isolated]
+    Start --> Headless[--headless / 画面なし・終了時に閉じる]
+    Headless --> Check
     Existing --> Probe[標準CDP接続先を確認]
     Probe --> Auto[通常CDP / 許可付きWebSocket / MCP autoConnectを選択]
     Endpoint --> CDP[指定CDPへ接続]
@@ -284,7 +296,7 @@ node scripts/chrome-devtools-runner.js --browser-url http://127.0.0.1:9222 "list
 node scripts/chrome-devtools-runner.js --isolated "open http://localhost:3000/login then read page"
 ```
 
-新規検証や既存のログイン状態を使わない確認向けです。runnerがChromeを別プロセスで起動し、確認終了後もウィンドウを残します。閉じる場合はChromeのウィンドウを手動で閉じてください。再接続には出力された `--browser-url` と明示的なタブ選択を使用できます。一時プロファイルは再接続用に残し、自動削除しません。`--existing` / `--isolated` は併用できず、`--isolated` と `--browser-url` / `--ws-endpoint`、明示モードと `--ensure-cdp` / カスタムサーバー指定 / 永続プロファイル指定も併用できません。
+新規検証や既存のログイン状態を使わない確認向けです。表示ありの既定動作では、runnerがChromeを別プロセスで起動し、確認終了後もウィンドウを残します。閉じる場合はChromeのウィンドウを手動で閉じてください。再接続には出力された `--browser-url` と明示的なタブ選択を使用できます。一時プロファイルは再接続用に残し、自動削除しません。`--existing` / `--isolated` は併用できず、`--isolated` と `--browser-url` / `--ws-endpoint`、明示モードと `--ensure-cdp` / カスタムサーバー指定 / 永続プロファイル指定も併用できません。
 
 バックグラウンド起動時は `--no-startup-window` でChromeを起動し、CDPの `Target.createTarget` で表示用ウィンドウを1つ作成します（`newWindow: true`、`background: true`、`focus: false`）。作成に失敗した場合は停止します。既存Chromeへの接続時はこの起動処理を行いません。
 
