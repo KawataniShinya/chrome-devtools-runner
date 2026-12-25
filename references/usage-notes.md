@@ -20,7 +20,9 @@ npm run test:browser
 | `tests/version.test.js` | exact バージョンと lock の一致、未導入・不一致時の停止、明示サーバー、新旧 pageId スキーマ |
 | `tests/browser/smoke.test.js` | 実 MCP 初期化・バージョン、画面取得、引用符付き入力、対象フォーム送信、曖昧クリック拒否、画面幅 |
 
-ブラウザテストは `--headless --isolated` の Chrome とローカル fixture を使います。外部サイトの認証情報は不要です。終了時は MCP を閉じます。通常の Chrome 更新は固定していないため、MCP の固定だけで全実行環境の再現性を保証するものではありません。
+ブラウザテストは表示ありの専用ChromeとヘッドレスChromeの両方でローカル fixture を使います。外部サイトの認証情報は不要です。終了時は MCP を閉じます。通常の Chrome 更新は固定していないため、MCP の固定だけで全実行環境の再現性を保証するものではありません。
+
+macOSのデスクトップで `RUNNER_TEST_FOCUS=1 npm run test:browser` を実行すると、起動・遷移・タブ作成・入力・クリック・タブ切り替え中の前面アプリのPIDを約80ms間隔で取得します。専用ChromeのPIDが一度でも観測された場合は失敗です。実行中はそのウィンドウを手動で選択しないでください。サンプリング間隔より短い切り替えは検出できないことがあります。
 
 CI は Node.js 20.19.0 / 22.12.0 / 24.15.0 で構文・Chrome不要テストを実行します。Chrome を使う確認はローカルの `test:browser` で別途実施してください。
 

@@ -85,6 +85,7 @@ function parseArgs(argv) {
     let wsEndpoint = null;
     let ensureCdp = false;
     let browserMode = null;
+    let foreground = false;
     let cdpHost = DEFAULT_CDP_HOST;
     let cdpPort = DEFAULT_CDP_PORT;
     let cdpStartupTimeoutMs = DEFAULT_CDP_STARTUP_TIMEOUT_MS;
@@ -106,6 +107,11 @@ function parseArgs(argv) {
             continue;
         }
 
+        if (value === '--foreground') {
+            if (inlineValue !== null) throw new Error('--foreground does not take a value.');
+            foreground = true;
+            continue;
+        }
         if (value === '--full') {
             view.full = true;
             continue;
@@ -222,6 +228,7 @@ function parseArgs(argv) {
 
     return {
         browserMode,
+        foreground,
         debug,
         stdin,
         view,
@@ -558,6 +565,7 @@ class ChromeMcpCli {
         this.latestSnapshot = null;
         this.currentPageId = null;
         this.currentPageIndex = null;
+        this.foreground = options.foreground === true;
         this.requireExplicitTab = Boolean(options.requireExplicitTab);
         this.explicitTabSelected = false;
         this.currentViewport = null;
@@ -1102,17 +1110,18 @@ class ChromeMcpCli {
     }
 
     async openNewTab(url) {
+        const params = {url, background: !this.foreground};
         if (this.requireExplicitTab) {
             this.explicitTabSelected = false;
             this.currentPageId = null;
             this.currentPageIndex = null;
             this.latestSnapshot = null;
-            await this.callTool(this.requireTool('new_page'), {url});
+            await this.callTool(this.requireTool('new_page'), params);
             return `Opened new tab ${url}. Use list tabs then switch tab <exact URL or ID> to select it.`;
         }
         const tool = this.requireTool('new_page');
         const previousPages = this.hasTool('list_pages') ? await this.listPages().catch(() => []) : [];
-        await this.callTool(tool, {url});
+        await this.callTool(tool, params);
         this.latestSnapshot = null;
         await this.syncCurrentPageId(url, {preferSelected: true, previousPages});
         await this.autoSelectPageContext().catch(error => {
@@ -1811,7 +1820,7 @@ class ChromeMcpCli {
         }).join('\n')}`;
     }
 
-    async selectPage(target, bringToFront = true) {
+    async selectPage(target, bringToFront = this.foreground) {
         const tool = this.requireTool('select_page');
         const payload = {bringToFront};
 
@@ -1844,8 +1853,7 @@ class ChromeMcpCli {
             throw new Error(`Tab not found: ${target}`);
         }
 
-        // Reconnecting selects an automation target without raising the user’s Chrome window.
-        await this.selectPage(page, !this.requireExplicitTab);
+        await this.selectPage(page, this.foreground);
         this.explicitTabSelected = true;
         await this.waitForSelectedPage(page).catch(error => {
             this.logDebug('selected tab verification failed:', error.message);
@@ -2673,7 +2681,10 @@ async function prepareRuntime(options) {
         const chromePath = runtime.chromePath || defaultChromePath();
         ensureChromeExecutable(chromePath);
         runtime.chromeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-devtools-runner-'));
-        const child = launchChromeForCdp({chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir, logFile: runtime.chromeLogFile});
+        const child = launchChromeForCdp({
+            chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir,
+            logFile: runtime.chromeLogFile, foreground: runtime.foreground,
+        });
         runtime.chromePid = child.pid;
         let launchError;
         child.once('error', error => { launchError = error; });
@@ -2693,7 +2704,7 @@ async function prepareRuntime(options) {
                 await delay(100);
             }
             if (!runtime.browserUrl) throw new Error('Timed out waiting for the new Chrome debugging port.');
-            await waitForCdp(runtime.browserUrl, runtime.cdpStartupTimeoutMs, child, runtime.chromeLogFile, chromePath);
+            await finishChromeStartup(runtime, child, chromePath);
         } catch (error) {
             if (child.pid) child.kill();
             throw error;
@@ -2838,6 +2849,7 @@ async function ensureCdp(options) {
 
     const cdpPort = browserUrlPort(options.browserUrl) || options.cdpPort;
     const child = launchChromeForCdp({
+        foreground: options.foreground,
         chromePath,
         cdpPort,
         userDataDir: options.chromeUserDataDir,
@@ -2845,10 +2857,71 @@ async function ensureCdp(options) {
     });
 
     writeOutput('error', `[cdp] starting Chrome pid=${child.pid} port=${cdpPort} userDataDir=${options.chromeUserDataDir}`);
-    await waitForCdp(options.browserUrl, options.cdpStartupTimeoutMs, child, options.chromeLogFile, chromePath);
+    try {
+        await finishChromeStartup(options, child, chromePath);
+    } catch (error) {
+        if (child.pid) child.kill();
+        throw error;
+    }
+}
+
+async function finishChromeStartup(options, child, chromePath) {
+    const version = await waitForCdp(options.browserUrl, options.cdpStartupTimeoutMs, child, options.chromeLogFile, chromePath);
+    if (!options.foreground) {
+        await createBackgroundWindow(version.webSocketDebuggerUrl, options.cdpStartupTimeoutMs);
+    }
+}
+
+// Chrome can activate the app when it creates its startup window. Instead, request
+// one visible, inactive window after CDP is ready. Never retry a lost response.
+function createBackgroundWindow(endpoint, timeoutMs) {
+    const WebSocket = require('ws');
+    return new Promise((resolve, reject) => {
+        const socket = new WebSocket(endpoint, {handshakeTimeout: timeoutMs});
+        const timer = setTimeout(() => finish(new Error('Background window creation timed out')), timeoutMs);
+        let settled = false;
+        function finish(error) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.terminate();
+            if (error) reject(error);
+            else resolve();
+        }
+        socket.once('error', finish);
+        socket.once('close', () => finish(new Error('Chrome disconnected before creating the background window')));
+        socket.once('open', () => socket.send(JSON.stringify({
+            id: 1, method: 'Target.createTarget',
+            params: {url: 'about:blank', newWindow: true, background: true, focus: false},
+        })));
+        socket.on('message', data => {
+            try {
+                const response = JSON.parse(data);
+                if (response.id !== 1) return;
+                if (!response.result?.targetId) {
+                    return finish(new Error(response.error?.message || 'Chrome did not return a background target'));
+                }
+                finish();
+            } catch (error) {
+                finish(error);
+            }
+        });
+    });
 }
 
 function launchChromeForCdp(options) {
+    if (!options.foreground) {
+        const expected = require('../package.json').dependencies.ws;
+        let installed;
+        try {
+            installed = require('ws/package.json').version;
+        } catch {
+            // Give existing installations an upgrade instruction before launching Chrome.
+        }
+        if (installed !== expected) {
+            throw new Error(`Pinned ws ${expected} is required for background startup. Run npm ci --ignore-scripts in the skill directory.`);
+        }
+    }
     const args = buildChromeLaunchArgs(options);
     const stdio = buildChromeStdio(options.logFile);
     const child = spawn(options.chromePath, args, {
@@ -2867,7 +2940,7 @@ function buildChromeLaunchArgs(options) {
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-search-engine-choice-screen',
-        'about:blank',
+        options.foreground ? 'about:blank' : '--no-startup-window',
     ];
 }
 
@@ -2906,7 +2979,7 @@ async function waitForCdp(browserUrl, timeoutMs, child = null, logFile = null, c
                 if (!version || typeof version !== 'object' || !version.webSocketDebuggerUrl) {
                     throw new Error('CDP version response missing webSocketDebuggerUrl');
                 }
-                return;
+                return version;
             }
         } catch (error) {
             lastError = error;
@@ -3052,6 +3125,7 @@ function renderUsage() {
         '',
         'Options:',
         '  --existing (connect to running Chrome; requires remote debugging and Chrome approval)',
+        '  --foreground (request foreground launch and tab activation. Default: visible background Chrome)',
         '  --isolated (default: launch an independent Chrome with a temporary profile)',
         '  --full / --offset N / --limit N / --text-limit N / --filter TEXT',
         '  --output PATH (save a redacted JSON report; existing files are never overwritten)',
@@ -3135,6 +3209,7 @@ async function main() {
             debug: options.debug,
             browserUrl: runtime.browserUrl,
             view: options.view,
+            foreground: runtime.foreground,
             requireExplicitTab: runtime.browserMode === 'existing',
             onResult: record => {
                 report.steps.push(record);
@@ -3185,4 +3260,4 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime};
+module.exports = {ChromeMcpCli, McpStdioClient, parseArgs, splitInstructions, redactOutput, rememberInput, buildServerCommand, prepareRuntime, buildChromeLaunchArgs, createBackgroundWindow};

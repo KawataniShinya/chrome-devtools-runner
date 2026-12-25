@@ -83,7 +83,7 @@ test('new tab in an existing browser requires a fresh explicit selection', async
     await cli.openNewTab('https://example.test/new');
     assert.equal(cli.explicitTabSelected, false);
     assert.equal(cli.currentPageId, null);
-    assert.deepEqual(calls, [{name: 'new_page', args: {url: 'https://example.test/new'}}]);
+    assert.deepEqual(calls, [{name: 'new_page', args: {url: 'https://example.test/new', background: true}}]);
     await assert.rejects(cli.executeAction({type: 'title'}), /explicitly selected tab/);
 });
 test('failed tab selection does not read diagnostics from an unselected page', async () => {
@@ -131,4 +131,65 @@ test('explicit websocket bypasses detection and conflicting launch modes fail', 
         assert.throws(() => parseArgs(['--ws-endpoint', endpoint, ...flags]));
     }
     assert.throws(() => parseArgs(['--ws-endpoint', 'https://example.test']));
+});
+
+test('foreground is an explicit, valueless option', () => {
+    assert.equal(parseArgs(['title']).foreground, false);
+    assert.equal(parseArgs(['--foreground', 'title']).foreground, true);
+    assert.throws(() => parseArgs(['--foreground=false', 'title']), /does not take a value/);
+});
+
+for (const foreground of [false, true]) {
+    test(`startup and explicit tab actions honor foreground=${foreground}`, async () => {
+        const {buildChromeLaunchArgs} = require('../scripts/chrome-devtools-runner');
+        const args = buildChromeLaunchArgs({foreground, cdpPort: 0, userDataDir: '/tmp/test'});
+        assert.equal(args.includes('--no-startup-window'), !foreground);
+        assert.equal(args.includes('about:blank'), foreground);
+        assert.ok(!args.some(arg => arg.startsWith('--headless')));
+        const url = 'https://example.test/';
+        for (const requireExplicitTab of [false, true]) {
+            const calls = [];
+            const cli = new ChromeMcpCli({
+                tools: ['new_page', 'select_page', 'navigate_page', 'list_pages'].map(name => ({name})),
+                callTool: async (name, params) => { calls.push([name, params]); },
+            }, {foreground, requireExplicitTab});
+            cli.listPages = async () => [{pageId: 1, selected: true, url}];
+            cli.waitForPageSelectionChange = cli.listPages;
+            await cli.switchTab('1');
+            assert.deepEqual(calls.shift(), ['select_page', {pageId: 1, bringToFront: foreground}]);
+            await cli.openPage(url);
+            assert.equal(calls[0][1].bringToFront, foreground && !requireExplicitTab);
+            assert.equal(calls[1][0], 'navigate_page');
+            calls.length = 0;
+            await cli.openNewTab(url);
+            assert.deepEqual(calls.shift(), ['new_page', {url, background: !foreground}]);
+            assert.ok(calls.every(([, params]) => !params.bringToFront));
+            assert.equal(cli.explicitTabSelected, !requireExplicitTab);
+        }
+    });
+}
+
+test('background startup requests one visible inactive window and propagates CDP errors', async t => {
+    const {WebSocketServer} = require('ws');
+    const {once} = require('node:events');
+    const {createBackgroundWindow} = require('../scripts/chrome-devtools-runner');
+    const server = new WebSocketServer({host: '127.0.0.1', port: 0});
+    t.after(() => server.close());
+    await once(server, 'listening');
+    const endpoint = `ws://127.0.0.1:${server.address().port}`;
+    const requests = [];
+    server.on('connection', socket => socket.on('message', data => {
+        const request = JSON.parse(data);
+        requests.push(request);
+        socket.send(JSON.stringify({method: 'Target.targetCreated'}));
+        const reply = requests.length === 1 ? {result: {targetId: 'page'}} : {error: {message: 'creation failed'}};
+        socket.send(JSON.stringify({id: request.id, ...reply}));
+    }));
+    await createBackgroundWindow(endpoint, 2000);
+    await assert.rejects(createBackgroundWindow(endpoint, 2000), /creation failed/);
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+        assert.equal(request.method, 'Target.createTarget');
+        assert.deepEqual(request.params, {url: 'about:blank', newWindow: true, background: true, focus: false});
+    }
 });

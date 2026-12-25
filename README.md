@@ -31,6 +31,22 @@ npm ci --ignore-scripts
 
 どちらの場合も、確認後はChromeを開いたままにします。新規Chromeは普段のChromeのログイン状態を引き継ぎません。
 
+### 前面表示の指定
+
+既定では、画面を表示したままバックグラウンドで操作します。起動済みのChromeに接続する場合も同じです。
+
+| 依頼の例 | runner の動作 |
+|---|---|
+| 「ブラウザで確認して」「作業中なのでずっと背面で確認して」 | 新しいウィンドウやタブの作成、操作対象の選択で前面表示を要求しません。 |
+| 「Chromeを前面に出して操作して」 | `--foreground` を付け、通常の起動とタブのアクティブ化を要求します。 |
+
+```bash
+node scripts/chrome-devtools-runner.js "open http://localhost:3000 then read page"
+node scripts/chrome-devtools-runner.js --foreground "open http://localhost:3000 then read page"
+```
+
+指定はコマンドごとに有効です。バックグラウンドでは、操作対象と画面上で選択されているタブが異なることがあります。すでに前面にあるウィンドウを背面に移動する機能はありません。OSの許可画面、サイトが開く別ウィンドウ、Chromeのバージョンや環境によってはフォーカスが移ることがあります。
+
 ### 新規Chromeで確認する場合（既定）
 
 Chromeの指定を省略すると、新規Chromeで確認します。
@@ -111,6 +127,7 @@ flowchart TD
     Guide -. 手順を提供 .-> Codex
     Codex -->|命令を渡してrunnerを起動| Runner
     Runner -->|操作結果・検証結果| Codex
+    Runner -->|CDP：起動時のウィンドウ作成| Chrome
     Server <-->|CDP：ブラウザ操作・情報取得| Chrome
     Chrome <-->|HTTP / HTTPS| App
     style Skill fill:#eef6ff,stroke:#2563eb,stroke-width:3px
@@ -155,15 +172,16 @@ chrome-devtools-runner/
 ├── SKILL.md                         # Codex向けの手順
 ├── README.md                        # 構成・導入・操作方法
 ├── scripts/chrome-devtools-runner.js # runnerとMCPクライアント処理
-├── package.json                     # 使用するMCPサーバーのバージョン
+├── package.json                     # 使用する依存パッケージのバージョン
 ├── package-lock.json                # インストール内容の固定
 └── node_modules/                    # npm ciで生成。Git管理対象外
-    └── chrome-devtools-mcp/          # 外部のMCPサーバープログラム
+    ├── chrome-devtools-mcp/          # 外部のMCPサーバープログラム
+    └── ws/                           # 起動時にCDPへ接続するWebSocketクライアント
 ```
 
 以前の `npx -y chrome-devtools-mcp@latest` では、実行時期によって別のバージョンが使われる可能性がありました。現在は検証済みの **1.10.1** を使用し、サーバー更新による引数・返却形式の予期しない変化を防ぎます。更新するときは package と lock を一緒に変更し、回帰テストで確認します。
 
-固定対象は MCP サーバーのパッケージです。Chrome 本体は固定せず、Node.js は対応バージョン範囲を指定しています。実行環境全体を完全に固定するものではありません。明示的に `--server-command` などでサーバーを差し替えた場合は、この固定チェックの対象外です。
+MCP サーバーと、バックグラウンド起動用の `ws` を固定しています。更新時は `npm ci --ignore-scripts` を実行してください。Chrome 本体は固定せず、Node.js は対応バージョン範囲を指定しています。実行環境全体を完全に固定するものではありません。明示的に `--server-command` などでサーバーを差し替えた場合は、MCP の固定チェックを省略します。
 
 ### 実行時の流れ
 
@@ -252,7 +270,7 @@ Chromeの設定画面でサーバー稼働中と表示されていても、許�
 node scripts/chrome-devtools-runner.js --browser-url http://127.0.0.1:9222 "list tabs then switch tab 1 then read page"
 ```
 
-既存のChromeへの接続時、`switch tab` は操作対象のタブを選択します。この選択でChromeを前面に出す要求は送りません。再接続時は毎回明示選択が必要です。`new tab URL` で作成した場合も、その後に `list tabs` と `switch tab` で対象を選択します。タブを閉じた後は、次の操作前に選択し直してください。選択したタブへの遷移が失敗しても、別タブに切り替えて再試行しません。
+既存のChromeへの接続時、`switch tab` は操作対象のタブを選択します。既定ではこの選択でChromeを前面に出す要求は送りません。再接続時は毎回明示選択が必要です。`new tab URL` で作成した場合も、その後に `list tabs` と `switch tab` で対象を選択します。タブを閉じた後は、次の操作前に選択し直してください。選択したタブへの遷移が失敗しても、別タブに切り替えて再試行しません。
 
 ### 独立したChromeを使う
 
@@ -261,6 +279,8 @@ node scripts/chrome-devtools-runner.js --isolated "open http://localhost:3000/lo
 ```
 
 新規検証や既存のログイン状態を使わない確認向けです。runnerがChromeを別プロセスで起動し、確認終了後もウィンドウを残します。閉じる場合はChromeのウィンドウを手動で閉じてください。再接続には出力された `--browser-url` と明示的なタブ選択を使用できます。一時プロファイルは再接続用に残し、自動削除しません。`--existing` / `--isolated` は併用できず、`--isolated` と `--browser-url` / `--ws-endpoint`、明示モードと `--ensure-cdp` / カスタムサーバー指定 / 永続プロファイル指定も併用できません。
+
+バックグラウンド起動時は `--no-startup-window` でChromeを起動し、CDPの `Target.createTarget` で表示用ウィンドウを1つ作成します（`newWindow: true`、`background: true`、`focus: false`）。作成に失敗した場合は停止します。既存Chromeへの接続時はこの起動処理を行いません。
 
 ### 従来のCDP起動補助
 
@@ -315,7 +335,7 @@ node scripts/chrome-devtools-runner.js --isolated --stdin
 
 `--timeout MS`、`--show-tools`、`--show-tool-schemas`、`--debug` が利用できます。CDP 起動には `--cdp-host`、`--cdp-port`、`--cdp-startup-timeout`、`--chrome-path`、`--chrome-log-file` を指定できます。引数なしの実行でオプション一覧を表示します。
 
-`--server-command COMMAND` または `MCP_SERVER_COMMAND` でサーバーを差し替えられます。この場合はローカル依存の固定チェック対象外となります。信頼できるコマンドのみ指定してください。
+`--server-command COMMAND` または `MCP_SERVER_COMMAND` でサーバーを差し替えられます。この場合はMCPサーバーの固定チェックを省略します。信頼できるコマンドのみ指定してください。
 
 ## 開発・保守
 

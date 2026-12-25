@@ -13,6 +13,12 @@ Use the bundled runner script for browser-driven validation.
 - Do not wait for the user to mention MCP, CDP, or the runner by name.
 - When the request is broad, start from visible outcomes: open the page, perform the flow, verify what a user can see, and then report any technical evidence that supports that observation.
 
+## Window focus
+
+- Keep Chrome visible in the background by default. For requests such as 「ずっと背面で」「前面に出さずに」「フォーカスを奪わないで」, omit `--foreground` on every invocation, including retries and reconnections. Do not activate the app through other tools.
+- Only when the user asks to bring Chrome forward (「前面で操作して」「手前に表示して」), pass `--foreground`. This choice is independent of whether to use an existing Chrome. To bring an authorized running session forward, reconnect with that flag and explicitly `switch tab` to its target.
+- Background operation avoids requesting activation. It does not lower an already active window or control OS prompts and site-created windows.
+
 ## Workflow
 
 1. Locate this skill directory and run its bundled script:
