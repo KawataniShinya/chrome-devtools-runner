@@ -29,6 +29,8 @@ const os = require('node:os');
 const path = require('node:path');
 const {spawn, execFile} = require('node:child_process');
 const runFile = require('node:util').promisify(execFile);
+const {download} = require('./download');
+const {parseTable, readTable} = require('./table');
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -561,6 +563,7 @@ class ChromeMcpCli {
     constructor(client, options = {}) {
         this.client = client;
         this.debug = Boolean(options.debug);
+        this.isolated = options.isolated === true;
         this.browserUrl = options.browserUrl || null;
         this.toolsByName = new Map();
         this.latestSnapshot = null;
@@ -641,6 +644,17 @@ class ChromeMcpCli {
     }
 
     parseSegment(segment) {
+        const table = segment.match(/^table(?:\s+([\s\S]+))?$/i);
+        if (table) return parseTable(table[1] || '{}');
+        const upload = segment.match(/^upload\s+(.+)$/i);
+        if (upload) {
+            const {selector, text} = parseTypePayload(upload[1]);
+            if (!selector || !text) throw new Error('Expected upload <label or uid> <file>');
+            return {type: 'upload', selector, file: path.resolve(text)};
+        }
+        const download = segment.match(/^download\s+(.+)$/i);
+        if (download) return {type: 'download', selector: stripWrappingQuotes(download[1])};
+
         const titlePattern = /^(?:get\s+)?title$/i;
         if (titlePattern.test(segment) || /^タイトル(?:を)?(?:取得して|教えて|表示して|確認して)?$/.test(segment)) {
             return {type: 'title'};
@@ -925,6 +939,27 @@ class ChromeMcpCli {
             }
 
             switch (action.type) {
+            case 'table': {
+                const source = JSON.stringify(JSON.stringify(action.query));
+                const result = unwrapToolResult(await this.callTool(this.requireTool('evaluate_script'), {
+                    function: `() => (${readTable})(JSON.parse(${source}))`,
+                }));
+                if (result?.error) {
+                    const error = new Error(result.error + (result.candidates ? ' Candidates: ' + JSON.stringify(result.candidates) : ''));
+                    error.data = result;
+                    throw error;
+                }
+                if (!Number.isInteger(result?.count)) throw new Error('Invalid table response from MCP');
+                return result;
+            }
+            case 'download': {
+                if (!this.isolated || !this.browserUrl) throw new Error('Download requires a new isolated Chrome');
+                const {webSocketDebuggerUrl} = await getCdpVersion(this.browserUrl);
+                const {url} = await this.getCurrentPageState();
+                return await download(webSocketDebuggerUrl, url, () => this.clickSelector(action.selector));
+            }
+            case 'upload':
+                return await this.uploadFile(action.selector, action.file);
             case 'read-page':
                 return await this.readPage();
             case 'list-tabs':
@@ -1129,6 +1164,29 @@ class ChromeMcpCli {
             this.logDebug('failed to auto-select page after opening new tab:', error.message);
         });
         return `Opened new tab ${url}`;
+    }
+
+    async uploadFile(selector, file) {
+        const tool = this.requireTool('upload_file');
+        const evaluate = this.requireTool('evaluate_script');
+        if (!fs.statSync(file).isFile()) throw new Error('Expected a regular file');
+        const {elements} = await this.getSnapshot();
+        const {uid} = parseTargetHints(selector);
+        const matches = elements.filter(el => uid ? el.uid === uid : el.name === selector && el.role === 'button');
+        if (matches.length !== 1) throw new Error('Expected one file input by exact button label or uid, found ' + matches.length);
+        const args = [matches[0].uid];
+        const inspect = async () => unwrapToolResult(await this.callTool(evaluate, {
+            args,
+            function: `el => ({valid: el.isConnected && el.matches('input[type=file]:enabled'),
+                files: Array.from(el.files || [], f => f.name)})`,
+        }));
+        if (!(await inspect())?.valid) throw new Error('Expected an enabled file input');
+        await this.callTool(tool, {uid: args[0], filePaths: [file]});
+        const selected = await inspect();
+        if (selected?.files?.length !== 1 || selected.files[0] !== path.basename(file)) {
+            throw new Error('File selection could not be verified. Check for automatic submission before retrying.');
+        }
+        return {selected: selected.files[0]};
     }
 
     async clickSelector(selector, options = {}) {
@@ -3157,6 +3215,10 @@ function renderUsage() {
         'Managed CDP mode: start Chrome with CDP if the endpoint is not running.',
         '  node chrome-devtools-runner.js --ensure-cdp "open http://localhost:3000 then click Dashboard then reload then read page"',
         '',
+        '  table {"name":"Orders","where":{"ID":"42"},"columns":["Status"],"one":true}',
+        '  upload "Import CSV" "/tmp/test.csv" (select a file by label or uid)',
+        '  download "Export CSV" (new isolated Chrome, Node.js 22+)',
+        '',
         'Options:',
         '  --existing (connect to running Chrome; requires remote debugging and Chrome approval)',
         '  --foreground (request foreground launch and tab activation. Default: visible background Chrome)',
@@ -3242,6 +3304,7 @@ async function main() {
         const cli = new ChromeMcpCli(client, {
             debug: options.debug,
             browserUrl: runtime.browserUrl,
+            isolated: runtime.browserMode === 'isolated',
             view: options.view,
             foreground: runtime.foreground,
             requireExplicitTab: runtime.browserMode === 'existing',

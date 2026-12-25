@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>Operations</title>
+<section><div>テスト</div>
+<table><thead><tr><th>詳細<th>結果<th>操作</thead>
+<tbody><tr><td>旧<td>成功<td>無効
+<tr><td>新<td>成功<td><button>無効</button><button disabled>編集</button></tbody></table></section>
+<table aria-label="本番"><tr><th>結果<th>詳細<tr><td>成功<td>旧</table>
+<table hidden aria-label="本番"><tr><th>結果</table>
+<table><caption>Empty</caption><tr><th>ID</table>
+<label>Import<input type="file" aria-label="Import"></label>
+<button onclick="register()">Register</button><output></output>
+<script>
+    const registered = new Set();
+    async function register() {
+        const csv = await document.querySelector('input').files[0].text();
+        document.querySelector('output').textContent = registered.has(csv) ? 'Duplicate' : 'Registered';
+        registered.add(csv);
+    }
+</script>
+<a download="test.csv" href="data:text/csv,id%0A123">Export</a>
+<a download="test.pdf" href="data:application/pdf,%25PDF-1.4%0A%25%25EOF">PDF</a>
