@@ -36,7 +36,8 @@ test('X11 keeps the overlapping marker active and above isolated Chrome', {
     assert.deepEqual(stack(), [work], 'Use a clean virtual display with a window manager');
     assert.match(read('xprop', '-id', work, 'WM_CLASS'), /xmessage/i);
 
-    const runtime = await prepareRuntime(parseArgs(['title']));
+    // Allow slow CI hosts to publish DevToolsActivePort before checking focus.
+    const runtime = await prepareRuntime(parseArgs(['--cdp-startup-timeout', '30000', 'title']));
     t.after(() => process.kill(runtime.chromePid, 'SIGTERM'));
     function verify(stage) {
         const order = stack();
