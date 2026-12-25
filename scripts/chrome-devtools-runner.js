@@ -299,6 +299,8 @@ class McpStdioClient {
         this.buffer = '';
         this.nextId = 1;
         this.pending = new Map();
+        this.signal = options.signal;
+        this.signal?.addEventListener('abort', () => this.rejectPending(this.signal.reason), {once: true});
         this.exitPromise = null;
         this.serverInfo = null;
         this.serverCapabilities = {};
@@ -320,6 +322,9 @@ class McpStdioClient {
             env: process.env,
         });
 
+        // A terminal interrupt can close the MCP pipe before the runner sees SIGINT.
+        this.child.stdin.on('error', error => this.rejectPending(error));
+
         this.child.stdout.on('data', chunk => {
             this.buffer += chunk.toString('utf8');
             this.consumeMessages();
@@ -340,6 +345,14 @@ class McpStdioClient {
         await this.initialize();
         this.tools = await this.listTools();
         return this;
+    }
+
+    rejectPending(error) {
+        for (const {timer, reject} of this.pending.values()) {
+            clearTimeout(timer);
+            reject(error);
+        }
+        this.pending.clear();
     }
 
     consumeMessages() {
@@ -479,6 +492,7 @@ class McpStdioClient {
     }
 
     sendRequest(method, params, timeoutMs = this.timeoutMs) {
+        if (this.signal?.aborted) return Promise.reject(this.signal.reason);
         const id = this.nextId++;
 
         return new Promise((resolve, reject) => {
@@ -909,6 +923,7 @@ class ChromeMcpCli {
         const outputs = [];
         this.results = [];
         for (let i = 0; i < actions.length; i += 1) {
+            this.client.signal?.throwIfAborted();
             const action = {...actions[i]};
             const step = i + 1;
             if (['click', 'eval'].includes(action.type) && actions[i + 1]?.type === 'dialog') {
@@ -927,7 +942,8 @@ class ChromeMcpCli {
                 throughStep: i + 1,
                 total: actions.length,
                 action: describeAction(action),
-                status: failure ? 'failed' : this.pendingDialog ? 'awaiting-dialog' : 'succeeded',
+                status: this.client.signal?.aborted ? 'interrupted' :
+                    failure ? 'failed' : this.pendingDialog ? 'awaiting-dialog' : 'succeeded',
                 durationMs: Date.now() - startedAt,
                 ...(failure ? {error: {message: failure.message, code: failure.code, context: failure.data}} : {output}),
             });
@@ -1027,6 +1043,7 @@ class ChromeMcpCli {
                 throw new Error(`Unknown action type: ${action.type}`);
             }
         } catch (error) {
+            this.client.signal?.throwIfAborted();
             if (this.requireExplicitTab && !this.explicitTabSelected) throw error;
             throw await this.enrichError(action, error);
         }
@@ -1843,6 +1860,7 @@ class ChromeMcpCli {
     async waitForCondition(timeoutMs, predicate, message) {
         const startedAt = Date.now();
         while (Date.now() - startedAt < timeoutMs) {
+            this.client.signal?.throwIfAborted();
             if (await predicate()) {
                 return;
             }
@@ -2728,11 +2746,14 @@ function renderToolSchemas(tools) {
 
 // Only the newly spawned headless process and its private profile belong to
 // this invocation. Wait for Chrome to exit before removing the profile.
-function headlessCleanup(child, profile) {
+function headlessCleanup(child, profile, signal) {
     const closed = new Promise(resolve => child.once('close', resolve));
     const terminate = () => {
-        if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
+        if (child.pid && !child.killed && child.exitCode === null && child.signalCode === null) child.kill();
     };
+    // Interrupt CDP waits promptly. The normal cleanup path still owns the
+    // exit wait and profile removal, including when the group already exited.
+    signal?.addEventListener('abort', terminate, {once: true});
     process.once('exit', terminate);
     return async () => {
         terminate();
@@ -2741,6 +2762,7 @@ function headlessCleanup(child, profile) {
             await closed;
         } finally {
             clearTimeout(timer);
+            signal?.removeEventListener('abort', terminate);
             process.off('exit', terminate);
         }
         await fs.promises.rm(profile, {recursive: true, force: true, maxRetries: 3});
@@ -2777,22 +2799,24 @@ async function prepareRuntime(options) {
         const chromePath = runtime.chromePath || defaultChromePath();
         ensureChromeExecutable(chromePath);
         runtime.chromeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-devtools-runner-'));
-        if (!runtime.headless && !runtime.foreground && process.platform === 'linux' &&
-            (process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland')) {
-            writeOutput('error', '[browser] Wayland may give Chrome keyboard focus at startup. Use --headless for a windowless run.');
-        }
-        const child = launchChromeForCdp({
-            headless: runtime.headless,
-            chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir,
-            logFile: runtime.chromeLogFile, foreground: runtime.foreground,
-        });
-        runtime.chromePid = child.pid;
-        if (runtime.headless) runtime.cleanup = headlessCleanup(child, runtime.chromeUserDataDir);
-        let launchError;
-        child.once('error', error => { launchError = error; });
-        const deadline = Date.now() + runtime.cdpStartupTimeoutMs;
+        let child;
         try {
+            if (!runtime.headless && !runtime.foreground && process.platform === 'linux' &&
+                (process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === 'wayland')) {
+                writeOutput('error', '[browser] Wayland may give Chrome keyboard focus at startup. Use --headless for a windowless run.');
+            }
+            child = launchChromeForCdp({
+                headless: runtime.headless,
+                chromePath, cdpPort: 0, userDataDir: runtime.chromeUserDataDir,
+                logFile: runtime.chromeLogFile, foreground: runtime.foreground,
+            });
+            runtime.chromePid = child.pid;
+            if (runtime.headless) runtime.cleanup = headlessCleanup(child, runtime.chromeUserDataDir, runtime.signal);
+            let launchError;
+            child.once('error', error => { launchError = error; });
+            const deadline = Date.now() + runtime.cdpStartupTimeoutMs;
             while (Date.now() < deadline) {
+                runtime.signal?.throwIfAborted();
                 if (launchError) throw launchError;
                 if (child.exitCode !== null || child.signalCode !== null) throw new Error('Chrome exited before CDP became available.');
                 const activePort = path.join(runtime.chromeUserDataDir, 'DevToolsActivePort');
@@ -2807,14 +2831,18 @@ async function prepareRuntime(options) {
             }
             if (!runtime.browserUrl) throw new Error('Timed out waiting for the new Chrome debugging port.');
             await finishChromeStartup(runtime, child, chromePath);
+            runtime.signal?.throwIfAborted();
+            runtime.serverCommand = buildServerCommand(runtime);
         } catch (error) {
             if (runtime.cleanup) await runtime.cleanup();
+            else if (!child) fs.rmSync(runtime.chromeUserDataDir, {recursive: true, force: true});
             else if (child.pid) child.kill();
             throw error;
         }
         if (!runtime.headless) {
             writeOutput('log', `[browser] New Chrome will remain open after this run. Reconnect with --browser-url ${runtime.browserUrl} and explicitly select a tab.`);
         }
+        return runtime;
     }
     runtime.serverCommand = buildServerCommand(runtime);
 
@@ -3097,14 +3125,7 @@ function buildChromeStdio(logFile) {
 async function waitForCdp(browserUrl, timeoutMs, child = null, logFile = null, chromePath = null) {
     const startedAt = Date.now();
     let lastError = null;
-    let launchExit = null;
     let stableSince = null;
-
-    if (child) {
-        child.once('exit', (code, signal) => {
-            launchExit = {code, signal};
-        });
-    }
 
     while (Date.now() - startedAt < timeoutMs) {
         try {
@@ -3124,10 +3145,10 @@ async function waitForCdp(browserUrl, timeoutMs, child = null, logFile = null, c
         } catch (error) {
             lastError = error;
             stableSince = null;
-            if (launchExit) {
+            if (child && (child.signalCode !== null || child.exitCode !== null)) {
                 throw new Error(formatChromeStartupFailure({
-                    code: launchExit.code,
-                    signal: launchExit.signal,
+                    code: child.exitCode,
+                    signal: child.signalCode,
                     logFile,
                     chromePath,
                 }));
@@ -3299,6 +3320,12 @@ async function main() {
     let runtime;
     let reportFd = null;
     const report = {status: 'running', steps: []};
+    const interrupt = new AbortController();
+    const onInterrupt = signal => {
+        if (interrupt.signal.aborted) return;
+        report.signal = signal;
+        interrupt.abort(new Error(`Headless run interrupted by ${signal}`));
+    };
     const saveReport = () => {
         if (reportFd === null) return;
         const contents = JSON.stringify(sanitizeReport(report), null, 2) + '\n';
@@ -3323,6 +3350,11 @@ async function main() {
                 if (['type', 'type-active'].includes(action.type)) rememberInput(action.text);
             }
         }
+        if (options.headless) {
+            options.signal = interrupt.signal;
+            process.on('SIGINT', onInterrupt);
+            process.on('SIGTERM', onInterrupt);
+        }
         if (options.outputPath !== null) {
             reportFd = fs.openSync(options.outputPath, 'wx', 0o600);
             saveReport();
@@ -3344,6 +3376,7 @@ async function main() {
             command: runtime.serverCommand,
             debug: runtime.debug,
             timeoutMs: runtime.timeoutMs,
+            signal: runtime.signal,
         });
 
         await client.start();
@@ -3390,6 +3423,7 @@ async function main() {
         report.status = cli.pendingDialog ? 'awaiting-dialog' : 'succeeded';
         saveReport();
     } catch (error) {
+        if (interrupt.signal.aborted) return;
         report.status = 'failed';
         report.error = {message: error.message, code: error.code, context: error.data};
         try { saveReport(); } catch (saveError) { writeOutput('error', 'Failed to save report:', saveError.message); }
@@ -3402,7 +3436,6 @@ async function main() {
         }
         process.exitCode = 1;
     } finally {
-        if (reportFd !== null) fs.closeSync(reportFd);
         if (client) {
             await client.close().catch(closeError => {
                 writeOutput('error', '[error] failed to close MCP client:', closeError.message);
@@ -3414,6 +3447,17 @@ async function main() {
                 process.exitCode = 1;
             });
         }
+        if (options?.headless) {
+            process.off('SIGINT', onInterrupt);
+            process.off('SIGTERM', onInterrupt);
+            if (interrupt.signal.aborted) {
+                report.status = 'interrupted';
+                process.exitCode = report.signal === 'SIGINT' ? 130 : 143;
+                writeOutput('error', '[interrupted]', interrupt.signal.reason.message);
+                try { saveReport(); } catch (error) { writeOutput('error', 'Failed to save report:', error.message); }
+            }
+        }
+        if (reportFd !== null) fs.closeSync(reportFd);
     }
 }
 
